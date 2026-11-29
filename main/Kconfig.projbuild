@@ -1,0 +1,110 @@
+menu "Companion robot"
+
+    config COMPANION_WIFI_SSID
+        string "Wi-Fi SSID (2.4 GHz only)"
+        default ""
+        help
+            SSID of the 2.4 GHz access point the robot joins. Left empty on
+            purpose: set it with `idf.py menuconfig` and keep your own SSID out
+            of the repository.
+
+    config COMPANION_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Password for the access point above. Never commit a real value.
+
+    config COMPANION_SERVER_HOST
+        string "Companion PC server host"
+        default "192.168.1.100"
+        help
+            IPv4 address of the PC that runs the ASR/LLM/TTS service.
+
+    config COMPANION_SERVER_PORT
+        int "Companion PC server port"
+        default 8000
+
+    config COMPANION_WS_HOST
+        string "Companion PC WebSocket host"
+        default "192.168.1.100"
+        help
+            IPv4 address of the PC that runs the streaming ASR/LLM/TTS service.
+
+    config COMPANION_WS_PORT
+        int "Companion PC WebSocket port"
+        default 8001
+
+    choice COMPANION_PIPELINE
+        prompt "Voice pipeline"
+        default COMPANION_PIPELINE_CLOUD
+        help
+            Where the ASR/LLM/TTS chain runs.
+
+    config COMPANION_PIPELINE_CLOUD
+        bool "Cloud APIs (device talks to the internet directly)"
+    config COMPANION_PIPELINE_STREAM
+        bool "PC streaming server (WebSocket, xiaozhi-style)"
+    config COMPANION_PIPELINE_SERIAL
+        bool "Serial WAV only (offline bring-up)"
+    endchoice
+
+    config COMPANION_CLOUD_BASE_URL
+        string "Cloud base URL (OpenAI-compatible)"
+        default "https://api.siliconflow.cn/v1"
+
+    config COMPANION_CLOUD_API_KEY
+        string "Cloud API key (voice: ASR + TTS)"
+        default ""
+
+    config COMPANION_ASR_MODEL
+        string "ASR model"
+        default "Qwen/Qwen3-ASR-1.7B"
+
+    config COMPANION_TTS_MODEL
+        string "TTS model"
+        default "FunAudioLLM/CosyVoice2-0.5B"
+
+    config COMPANION_TTS_VOICE
+        string "TTS voice"
+        default "FunAudioLLM/CosyVoice2-0.5B:alex"
+
+    config COMPANION_LLM_BASE_URL
+        string "LLM base URL (empty = cloud base URL)"
+        default ""
+
+    config COMPANION_LLM_API_KEY
+        string "LLM API key (empty = cloud API key)"
+        default ""
+
+    config COMPANION_LLM_MODEL
+        string "LLM model"
+        default "deepseek-ai/DeepSeek-V4-Flash"
+
+    config COMPANION_ALWAYS_LISTEN
+        bool "Always listen (no wake word needed)"
+        default n
+        help
+            Keep the microphone open and start a turn whenever speech rises
+            above the adaptive noise floor, ignoring the ASRPRO wake word.
+            Off by default: the microphone only opens after the wake word and
+            closes again after 30 s of silence, so background talk in the room
+            is never uploaded for recognition.
+
+endmenu
+
+config COMPANION_LED_COUNT
+    int "Number of WS2812B LEDs on the strip"
+    default 60
+    range 1 300
+    help
+        How many pixels the data line actually drives. A cut segment may have
+        only a handful; the animations scale to whatever is set here.
+
+config COMPANION_ENABLE_MOTION
+    bool "Drive the two SG90 servos and the WS2812B ring"
+    default y
+    help
+        Two SG90 servos (pan GPIO10, nod GPIO11) and a 60-LED WS2812B strip
+        (data GPIO38) show what the robot is doing: idle breathing, listening
+        green, thinking blue comet, warm nod while speaking, dim red when
+        muted. Turn this off to build a headless board without mechanics.
