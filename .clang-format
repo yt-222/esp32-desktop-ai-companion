@@ -1,0 +1,14 @@
+# ESP-IDF style: 4 spaces, 100 columns, attach braces.
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: false
+SortIncludes: true
+IncludeBlocks: Regroup
+PointerAlignment: Right
+AlignConsecutiveAssignments: false
+SpaceAfterCStyleCast: false

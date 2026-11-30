@@ -1,7 +1,7 @@
 # 项目记忆文档 · 基于 ESP32 的桌面语音陪伴机器人
 
-> **给新对话的第一句话：先读这份文件，需要细节再翻 [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)。**
-> 本文档是项目唯一入口摘要；`PROJECT_CONTEXT.md` 是按时间累积的完整技术日志（41 节，含每次实验的原始证据）；`README.md` 是面向外部读者的简介与状态摘要；`HANDOFF.md` 是 2026-11-13 的交接材料（历史，已过时，仅供追溯）。
+> **给新对话的第一句话：先读这份文件，需要细节再翻 [`docs/history/PROJECT_CONTEXT.md`](docs/history/PROJECT_CONTEXT.md)。**
+> 本文档是项目唯一入口摘要；`docs/history/PROJECT_CONTEXT.md` 是按时间累积的完整技术日志（42 节，含每次实验的原始证据）；`README.md` 是对外简介与快速开始；`AGENTS.md` 是协作约定（构建/验证/提交）；`docs/` 下是架构、硬件、云端协议、排错、路线图等专题文档。
 
 | 项 | 值 |
 |---|---|
@@ -98,21 +98,27 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 ```
 ├── main/                 固件主代码（main.c / display.c / motion.c / Kconfig.projbuild / assets/字库）
 ├── components/
-│   └── esp_websocket_client/   本地 vendored 组件（Apache-2.0，STREAM 档才用）
+│   └── esp_websocket_client/   本地 vendored 组件（Apache-2.0，STREAM 档才用，已裁剪为运行所需文件）
+├── docs/
+│   ├── README.md         文档索引（先读哪一篇）
+│   ├── architecture.md   分层、任务、DSP 前端、状态机
+│   ├── hardware.md       物料、引脚表、供电与接地
+│   ├── cloud-protocol.md 云端三段接口、时延预算、失败模式、成本
+│   ├── troubleshooting.md 症状 → 根因 → 处置
+│   ├── roadmap.md        阶段进度与计划
+│   ├── images/           自制插图（wiring / state-machine / oled-preview）
+│   └── history/          PROJECT_CONTEXT.md（42 节技术日志）、HANDOFF.md、README-legacy.md
+├── tools/                20 个开发脚本（见 §11；`make_docs_images.py` 生成插图）
 ├── partitions.csv        自定义分区表（factory 3 MB）
 ├── sdkconfig.defaults    公开的默认配置（不含任何真实凭证）
 ├── sdkconfig             本机真实配置（Wi-Fi/密钥，**已 gitignore，永不提交**）
 ├── PROJECT_MEMORY.md     ← 本文档，项目入口
-├── PROJECT_CONTEXT.md    完整技术日志（41 节，含每次验证的日志/时间戳）
-├── README.md             对外简介 + 各阶段状态摘要
-├── HANDOFF.md            2026-11-13 交接材料（历史快照，已过时）
+├── AGENTS.md             协作约定（构建环境、实机验证协议、提交规则、硬件红线）
+├── CONTRIBUTING.md       贡献指南
+├── CHANGELOG.md          里程碑变更记录
+├── README.md             对外简介 + 快速开始 + 文档索引
 ├── LICENSE / THIRD_PARTY_NOTICES.md / licenses/OFL-1.1.txt
-├── _work/
-│   ├── tools/            19 个开发脚本（见 §11）
-│   ├── captures/         每次实机验证的串口日志与 WAV（已 gitignore）
-│   ├── secrets/          本机密钥文件（已 gitignore）
-│   └── refs/             参考资料（小智源码摘录、OLED 厂商例程，已 gitignore）
-└── build*/               历史构建目录（已 gitignore）
+└── _work/                本地草稿（captures / secrets / refs，整目录 gitignore）
 ```
 
 ## 7. 进度总览
@@ -128,6 +134,7 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | C5 | 交互：唤醒才听 / 保持安静 / 冷却 / 称呼过滤 | ✅ 2026-11-24 |
 | C6 | 外设：OLED 四行、灯带状态、双舵机 | ✅（OLED 内容待目视确认） |
 | C7 | 合规：字库替换、许可证、脱敏、秘密扫描 | ✅ 2026-11-30 |
+| C8 | 仓库结构：docs/ 专题文档、tools/ 顶层脚本、AGENTS/CHANGELOG/插图 | ✅ 2026-11-30（编译通过，未烧） |
 | D | 外观/结构、长时间稳定性、体验打磨 | ⬜ 未开始 |
 
 ### 已完成的里程碑（按时间）
@@ -144,11 +151,12 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | 11-24 | "保持安静"、3 s 唤醒保护、30 s 空闲退出全部验证 | §37.3 |
 | 11-29 | 灯带点亮（DIN 端）+ 四状态灯效 + 舵机自检；**舵机确认转动** | §38.6、§41.2 |
 | 11-30 | 字库换 Noto/Cascadia、MIT 许可、文档脱敏、提交前密钥扫描 | §39、§40 |
+| 11-30 | 仓库重整：`docs/` 专题文档 + `tools/` 顶层 + AGENTS/CHANGELOG + 自制插图；重编通过（`0x149460`） | §42 |
 
 ## 8. 当前所处步骤
 
 - 板上固件 = 11-29 版（灯效/舵机 + 云端闭环），功能可用。
-- 11-30 只改了**字库位图与许可证**，编译产物 `0x149460` 已就绪但**还没烧**。
+- 11-30 改了**字库位图、许可证与仓库结构**；编译产物 `0x149460`（1,349,728 B）已就绪但**还没烧**。
 - 也就是说：**下一步动作是"烧字库版并目视确认 OLED 四行"**，之后进入外观/结构（阶段 D）。
 
 ## 9. 待办（按优先级）
@@ -181,11 +189,11 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | 11 | OLED 全黑但 I2C 有 ACK | SH1106/CH1116 不认识 SSD1306 的 `0x8D,0x14` 升压命令 | 同时发 `0xAD,0x8B` 与 `0x8D,0x14`，中间延时 100 ms |
 | 12 | 灯带不亮 | 数据线接在 `DO`（末颗输出）而非 `DIN` | 改接 DIN 端 |
 | 13 | 公开仓库泄露家庭 WiFi 密码 | 默认值写进了 `Kconfig.projbuild` 与 `sdkconfig.defaults` | 默认值清空 + 强推 + 文档脱敏 + `check_secrets.py` pre-commit；旧 SHA 仍可读（已知残留，用户接受） |
-| 14 | 改中文源文件后全变乱码 | PowerShell 5.1 用 GBK 读写 UTF-8 | 一律用 Python `io.open(encoding="utf-8")`；控制台乱码只是显示问题 |
+| 14 | 改中文源文件后全变乱码 | PowerShell 5.1 用 GBK 读写 UTF-8；`Set-Content -Encoding ascii` 的 here-string 会把中文写成 `?` | 一律用 Python `io.open(encoding="utf-8")` 或 `edit` 工具；控制台乱码只是显示问题，判断编码看文件本身 |
 | 15 | esp-sr 组件装不上 | 组件 CDN 403、GitHub raw 被污染、无代理 | 放弃 esp-sr，自研高通+AGC+软限幅+自适应 VAD |
 | 16 | `idf.py` 各种环境报错 | cmake 不在 PATH、python 环境缺 click、TMP 在 C: 盘 | 见 §12.1 的固定环境脚本 |
 
-## 11. 工具脚本（`_work/tools/`）
+## 11. 工具脚本（`tools/`）
 
 | 脚本 | 用途 |
 |---|---|
@@ -198,6 +206,8 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | `play_pcm.py` / `crc_probe.py` / `crc_positions.py` / `make_diag_wavs.py` | PC 推 PCM 播放、校验和/字节定位、诊断音频生成 |
 | `gen_oled_font.py` / `preview_font.py` | 生成 OLED 点阵字库 / 渲染预览图核对字形 |
 | `check_secrets.py` / `install_git_hooks.py` | 提交前密钥扫描 / 安装 pre-commit hook |
+| `check_links.py` | 校验 Markdown 相对链接（当前 46 条、0 断链） |
+| `make_docs_images.py` | 生成 `docs/images/wiring.png` 与 `state-machine.png`（纯 Pillow 绘制，无版权素材） |
 
 ## 12. 操作手册
 
@@ -238,7 +248,7 @@ idf.py -p COM25 -b 460800 flash     # 环境同上
 ### 12.4 提交约定
 
 ```powershell
-python _work\tools\check_secrets.py --all   # 必须 clean
+python tools\check_secrets.py --all          # 必须 clean
 git add -A
 git -c user.name="yt-222" -c user.email="yt-222@users.noreply.github.com" commit -m "..."
 git push origin main                        # 网络不稳时重试并核对远端 SHA
@@ -269,8 +279,10 @@ git ls-remote origin main                   # 必须等于本地 HEAD
 
 ## 15. 文档维护约定（每次都要做）
 
-- 任何代码、配置、字库、文档改动完成后，**同步更新本文件的 §7/§8/§9/§10**（进度、当前步骤、待办、问题），必要时更新 §4 参数表。
-- 细节证据追加到 `PROJECT_CONTEXT.md`（新开一节，写清"已验证/未验证/失败/无有效样本"与实际日志路径）。
+- 任何代码、配置、字库、文档改动完成后，**同步更新本文件的 §7/§8/§9/§10**（进度、当前步骤、待办、问题），必要时更新 §4 参数表；协作细节见 `AGENTS.md` §5。
+- 细节证据追加到 `docs/history/PROJECT_CONTEXT.md`（新开一节，写清"已验证/未验证/失败/无有效样本"与实际日志路径）。
+- `CHANGELOG.md` 按日期记里程碑；`docs/roadmap.md` 勾选进度；`docs/` 专题文档只保留"当前有效"内容。
 - `README.md` 的状态摘要保持与本文档 §7/§8 一致。
-- 提交前跑 `check_secrets.py`，提交后核对 `git ls-remote origin main` 与本地 HEAD 一致。
+- 改硬件或插图后，重跑 `python tools/make_docs_images.py` 更新 `docs/images/`。
+- 提交前跑 `tools/check_secrets.py --all`，提交后核对 `git ls-remote origin main` 与本地 HEAD 一致。
 - 本文件顶部的"最后更新"改为当天日期。

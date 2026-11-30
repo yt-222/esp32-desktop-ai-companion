@@ -1,0 +1,81 @@
+# Changelog
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；本项目按里程碑而非语义化版本推进。
+
+## [Unreleased]
+
+- 待烧录：OFL 字库替换版（`0x149460`），需目视确认 OLED 四行中文
+- 计划：录音"说完即停"（当前房间嘈杂时会录满 15 s）、首响压到 3 s 内、打断（barge-in）
+
+## 2026-11-30
+
+### Added
+- `PROJECT_MEMORY.md`：单文件项目记忆（状态 / 参数 / 问题-解法 / 决策 / 待办）
+- `AGENTS.md`：协作约定（构建环境、实机验证协议、提交规则、硬件红线）
+- `docs/`：架构、硬件、云端协议、排错、路线图五篇文档 + 两张自制插图
+- `tools/`：开发脚本从 `_work/tools` 迁到顶层（`check_secrets.py`、`serial_wav_listener.py` 等 20 个）
+- `CHANGELOG.md`、`CONTRIBUTING.md`、`.clang-format`
+- `LICENSE`（MIT）、`licenses/OFL-1.1.txt`、`THIRD_PARTY_NOTICES.md`
+
+### Changed
+- OLED 字库改由 Noto Sans SC（Medium 16 px）+ Cascadia Mono（14 px）栅格化，替换不可再分发的 SimHei/Consolas
+- `README.md` 重写为对外入口；旧版状态流水账移入 `docs/history/README-legacy.md`
+- `PROJECT_CONTEXT.md` → `docs/history/PROJECT_CONTEXT.md`、`HANDOFF.md` → `docs/history/HANDOFF.md`
+- `components/esp_websocket_client` 裁剪为运行所需文件（保留 LICENSE）
+- 文档内网 IP 占位化（`<PC_LAN_IP>` / `<ESP32_LAN_IP>`），示例统一 `192.168.1.100`
+
+### Fixed
+- `main/Kconfig.projbuild` 的 help 文案把灯带数据脚写成 GPIO38（板载 RGB），实际为 GPIO18
+
+### Security
+- 清除仓库中的 Wi-Fi SSID/密码与 BSSID，强制推送覆盖历史提交
+- 新增 `tools/check_secrets.py` + pre-commit hook，提交前拦截凭证与 `sk-` 密钥
+- 已知残留：旧提交 `e1d5f55…` 仍可按 SHA 通过 API 读取（GitHub 未 GC），处置见 `PROJECT_MEMORY.md` §10
+
+## 2026-11-29
+
+### Added
+- 双 SG90 舵机（水平 GPIO10 / 点头 GPIO11）与开机自检动作
+- WS2812B 灯带状态灯效：待机暖橙呼吸、在听绿、思考蓝彗星、说话随音量 + 点头、保持安静暗红
+- `main/motion.c` / `motion.h`：RMT + LEDC 驱动，40 Hz 渲染任务
+
+### Fixed
+- 灯带不亮：数据线误接 `DO`，改接 `DIN`
+- 待机灯效几乎不可见：亮度曲线与周期重新标定（2→120，6 s）
+
+## 2026-11-24
+
+### Added
+- 自适应 VAD：噪声底 EMA + 迟滞阈值 + 10 块 settle + 最少 6 块发声，1.5–2 m 正常音量可用
+- 会话模型："保持安静"立即闭麦、3 s 唤醒保护、30 s 空闲自动关闭、首句免称呼
+- 称呼过滤与 12 s 追问窗口、语气词过滤、播完 1.2 s 冷却（消除自听）
+- 灯带/舵机状态联动、OLED 四行状态
+
+### Fixed
+- 自己跟自己说话（I2S 启动瞬态 + 稳态底噪被判成语音）
+- 一句回答只有"嗯"（并发 TLS 导致 `mbedtls_ssl_setup -0x7F00`）
+
+## 2026-11-22
+
+### Added
+- 云端直连全链路：ASR（Qwen3-ASR）→ LLM（DeepSeek-V4-Flash 流式）→ TTS（CosyVoice2 PCM 流式）
+- LLM 流式 + 按句切分合成，首响从 4.1 s 降到 3.0–3.5 s
+- Wi-Fi STA + 断线重连、分区表改为 factory 3 MB
+- 扬声器通路（I2S1 + MAX98357A）与 PC 推 PCM 调试协议（`PCM_BEGIN:<bytes>:<crc>`）
+
+### Fixed
+- 串口 WAV 被 CRLF 扩容：TX 改 LF 行尾
+- PC 推 PCM 校验和不符：RX 方向把 `0x0D` 改写为 `0x0A`，改 LF 行尾
+- 播放"沙沙"：功放改独立 5 V 供电
+- `host_audio` 忙等饿死 `app_main`（`pdMS_TO_TICKS(5)==0`）
+
+## 2026-11-13 ~ 11-07
+
+### Added
+- ASRPRO 唤醒 + UART `WAKE`、INMP441 I2S 录音、定长 WAV 串口输出
+- DSP 前端：一阶高通（~140 Hz）+ RMS 目标 AGC（1×–160×）+ 软限幅
+- 15 s 硬上限与 VAD 静音结束（900 ms）
+
+### Verified
+- 串口 WAV 字节级完整（长度精确、宿主末块能量 == 设备日志）
+- 15 s 上限与 VAD 静音结束均通过实机取证

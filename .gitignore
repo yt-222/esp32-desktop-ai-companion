@@ -4,12 +4,9 @@
 /managed_components/
 dependencies.lock
 
-# Development scratch space: captures, vendor reference code and secrets must
-# never enter the repository.
-/_work/captures/
-/_work/refs/
-/_work/secrets/
-/_work/build*/
+# Development scratch space. Captures, vendor datasheets, local builds and
+# secrets must never enter the repository.
+/_work/
 /.memsearch/
 /.codex_opening_report_work/
 /UART_Probe/
@@ -20,3 +17,8 @@ dependencies.lock
 # Python caches
 __pycache__/
 *.pyc
+
+# Editor / OS noise
+.vscode/
+.DS_Store
+Thumbs.db
