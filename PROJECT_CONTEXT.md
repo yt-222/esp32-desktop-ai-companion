@@ -997,7 +997,7 @@ v1 的教训：`serial.flush()`（tcdrain）每块约 14 ms，叠加 16 ms 睡�
 ### 27.1 固件改动
 - 新增 `wifi_start_sta()`：`nvs_flash_init`（含 `NO_FREE_PAGES`/`NEW_VERSION_FOUND` 擦除重试）→ `esp_netif_init` → 事件组 → `esp_wifi_init` → 注册 `WIFI_EVENT`（STA_START 自动 `esp_wifi_connect`、DISCONNECTED 自动重连）与 `IP_EVENT_STA_GOT_IP`（记录 IP、置位事件组）→ 20 s 超时。
 - 新增 `http_probe()`：`esp_http_client_open` + `fetch_headers` + `read`，GET `http://<host>:<port>/ping`，打印状态码与 body 前 127 字节。
-- 凭证/地址走 Kconfig（新增 `main/Kconfig.projbuild`）：`CONFIG_COMPANION_WIFI_SSID="<ssid>"`、`CONFIG_COMPANION_WIFI_PASSWORD="<password>"`、`CONFIG_COMPANION_SERVER_HOST="192.168.1.103"`、`CONFIG_COMPANION_SERVER_PORT=8000`；`sdkconfig.defaults` 同步写入默认值。
+- 凭证/地址走 Kconfig（新增 `main/Kconfig.projbuild`）：`CONFIG_COMPANION_WIFI_SSID="<ssid>"`、`CONFIG_COMPANION_WIFI_PASSWORD="<password>"`、`CONFIG_COMPANION_SERVER_HOST="<PC_LAN_IP>"`、`CONFIG_COMPANION_SERVER_PORT=8000`；`sdkconfig.defaults` 同步写入默认值。
 - `main/CMakeLists.txt` REQUIRES 增补：`esp_wifi nvs_flash esp_netif esp_event esp_http_client`。
 - Wi-Fi 失败只 `ESP_LOGW`，不阻塞本地录音（`app_main` 继续进 UART 循环）。
 
@@ -1023,12 +1023,12 @@ I (1222) companion: Wi-Fi STA started, connecting to "<ssid>"
 W (2253) companion: Wi-Fi link lost; retrying          (首次关联失败，自动重连)
 I (4877) wifi:connected with <ssid>, aid = 2, channel 6, 40D, bssid = <ap-bssid>
 I (4878) wifi:security: WPA2-PSK, phy: bgn, rssi: -45
-I (5885) companion: Wi-Fi connected: ip=192.168.1.104
+I (5885) companion: Wi-Fi connected: ip=<ESP32_LAN_IP>
 I (5885) companion: Wi-Fi AP: ssid="<ssid>" rssi=-44 dBm channel=6
-I (5915) companion: HTTP probe http://192.168.1.103:8000/ping -> status=200 length=96
-        body="{"ok": true, "server": "companion-pc", "time": "2026-11-22T19:26:46", "client": "192.168.1.104"}"
+I (5915) companion: HTTP probe http://<PC_LAN_IP>:8000/ping -> status=200 length=96
+        body="{"ok": true, "server": "companion-pc", "time": "2026-11-22T19:26:46", "client": "<ESP32_LAN_IP>"}"
 ```
-- 板子 IP **192.168.1.104**，PC **192.168.1.103**，同网段、AP 未做客户端隔离。
+- 板子 IP **<ESP32_LAN_IP>**，PC **<PC_LAN_IP>**，同网段、AP 未做客户端隔离。
 - PC 端服务：`_work\tools\pc_server.py`（`ThreadingHTTPServer`，`GET /ping` 返回 JSON），后台运行，日志 `F:\dsh-cache\tmp\pc_server.log`。
 - 防火墙：PC 当前网络类别为"公用"，公用配置文件默认关闭，故**无需添加放行规则**（新建私有规则因非管理员被拒，未使用）。
 
@@ -1052,7 +1052,7 @@ I (5915) companion: HTTP probe http://192.168.1.103:8000/ping -> status=200 leng
 
 ### 28.3 实机结果（已验证，一次成功）
 - 烧录：`Wrote 942512 bytes (583747 compressed) at 0x00010000`、`Hash of data verified`。
-- 启动：`Wi-Fi connected: ip=192.168.1.104`、`HTTP probe ... -> status=200`（20:11:43）。
+- 启动：`Wi-Fi connected: ip=<ESP32_LAN_IP>`、`HTTP probe ... -> status=200`（20:11:43）。
 - 唤醒：`I (114262) companion: 57 41 4b 45` + `ASR wake event accepted; recording starts in 1000 ms`。
 - 录音：`Speech detected` → `silence=75` @ block 170 → `Silence detected; stopping after 54400 frames` → `Capture complete: frames=54400, PCM bytes=108800` → `PCM DSP gain_q8 min=256 max=10862 limited=0 hard_clipped=0`。
 - 串口 WAV：`WAV_EXPECTED=108844` / `WAV_SAVED ... received=108844 complete=1` / `HEADER_CONSISTENT=1`；`cr_0x0D=263 < lf_0x0A=368`；`TAIL block=169 energy=628190` == 设备 `Final stored PCM block energy=628190`。
@@ -1090,7 +1090,7 @@ server-> {"type":"tts","state":"stop"}
 
 ### 29.3 固件改动（`main\main.c`，工作区=构建副本）
 - 新增 include `esp_websocket_client.h`；`main\CMakeLists.txt` REQUIRES 追加 `esp_websocket_client json`。
-- `main\Kconfig.projbuild` 新增 `COMPANION_WS_HOST`（默认 `192.168.1.103`）、`COMPANION_WS_PORT`（默认 8001）。
+- `main\Kconfig.projbuild` 新增 `COMPANION_WS_HOST`（默认 `<PC_LAN_IP>`）、`COMPANION_WS_PORT`（默认 8001）。
 - 新增：`ws_send_text()`、`ws_send_audio()`、`ws_play_append()`（16 kHz 单声道→`speaker_write_mono`，攒满 320 帧即写 I2S1）、`ws_play_flush()`、`ws_event_handler()`（`WEBSOCKET_EVENT_CONNECTED` 发 hello；`op_code==0x02` 收音频；`0x01/0x00` 打印 JSON，遇到 `tts stop` flush 余数）、`ws_start()`（`reconnect_timeout_ms=3000`、`buffer_size=2048`、`task_stack=6144`）。
 - `record_wav()`：每个 I2S 读块（256 帧 = 16 ms）在 AGC/VAD 处理完后立即 `ws_send_audio()` 上行；结束时若 WS 在线则只发 `listen stop`，**不再**打串口 WAV、不再 HTTP 上传；WS 离线则回退到原路径（串口 WAV + `/upload`），保持离线可测。
 - `process_uart_byte()`：唤醒命中后先发 `{"type":"listen","state":"start"}` 再延时 1 s 开录。
@@ -1140,7 +1140,7 @@ server-> {"type":"tts","state":"stop"}
 
 用户（m02067）"打通就烧吧" → 烧录 → 监听 → 唤醒采集一次。
 
-- 烧录：`Wrote 1043248 bytes (656648 compressed) at 0x00010000`，`Hash of data verified`；启动 `Compile time: Nov 22 2026 21:17:56`、`ELF file SHA256: 6ceaf3cd3...`，16 MB flash、PSRAM 8 MB、`Wi-Fi connected: ip=192.168.1.104`（rssi -37 dBm）、`HTTP probe -> status=200`。
+- 烧录：`Wrote 1043248 bytes (656648 compressed) at 0x00010000`，`Hash of data verified`；启动 `Compile time: Nov 22 2026 21:17:56`、`ELF file SHA256: 6ceaf3cd3...`，16 MB flash、PSRAM 8 MB、`Wi-Fi connected: ip=<ESP32_LAN_IP>`（rssi -37 dBm）、`HTTP probe -> status=200`。
 - 第一轮（`_work\captures\20261122-212115-cloud-turn\serial.log`）：
   - `[194.5 s] 57 41 4b 45` → `ASR wake event accepted`
   - `[195.6 s] Recording up to 15 seconds: I2S GPIO4/5/6 at 16000 Hz`
@@ -1489,7 +1489,7 @@ SHA-256 `B35D4A8B61FFD5B9591DF1D967416806AD5018AC8426DEAA25347A132D66445E`。
 ### 36.7 尚未验证 / 已知限制
 - `0xFF6C0` 本轮日志在"追问被接受"处被监听脚本收工截断，**第二次回答的内容没有取到证据**（用户是否听到第二段笑话待确认）。
 - 仍未做 AEC：喇叭与麦克风同时工作时，靠 1.2 s 冷却规避自听；若把音量调大，仍可能自触发。
-- 网络里 `HTTP probe … cannot connect` 是 PC 端 8000 端口服务已停，云端链路不依赖它；板子本次 IP 为 `192.168.1.114`。
+- 网络里 `HTTP probe … cannot connect` 是 PC 端 8000 端口服务已停，云端链路不依赖它；板子本次 IP 为 `<ESP32_LAN_IP>`。
 - 每次唤醒/起声都会上传整段录音（不做流式上行），长句仍有 1.3 s 左右的"上传 + ASR"延迟。
 
 ## 37. 2026-11-24 18:47 会话模式（唤醒才听 + "保持安静"）实测通过（已验证）
@@ -1591,3 +1591,42 @@ SHA-256 `B35D4A8B61FFD5B9591DF1D967416806AD5018AC8426DEAA25347A132D66445E`。
 ### 38.7 事故教训
 - 用 PowerShell 5.1 的 `Get-Content -Raw` + `Set-Content -Encoding utf8` 改含中文的 UTF-8 源文件，会按 GBK 解码造成**双重编码**（`小诺` → `灏忚`），`main.c` 里 13 处中文字符串被毁。恢复办法：以未污染的 `F:\espidf\companion-build-src\main\main.c` 为基准，用 Python 重新施加钩子。**此后所有含中文的源码改动一律用 Python `io.open(encoding="utf-8")`。**
 - `Select-String` 输出中文乱码通常只是控制台按 GBK 解码显示，不代表文件损坏——用 `read` 工具或 Python 复核再判断。
+
+
+## 39. 2026-11-30 合规收尾：字体替换、许可证、秘密扫描
+
+### 39.1 为什么换字体
+- 原 `_work/tools/gen_oled_font.py` 用 `C:\Windows\Fonts\simhei.ttf`（中易黑体）与 `consola.ttf`（Consolas）渲染 `main/assets/*.bin`，两者都不是可再分发授权，仓库公开后构成版权风险。公开的只是位图，但位图是字体的衍生表现，仍按保守做法替换。
+
+### 39.2 新字体与生成方式
+- 中文：`C:\Windows\Fonts\NotoSansSC-VF.ttf`（可变字重），取 **Medium** 实例、16 px；ASCII：`C:\Windows\Fonts\CascadiaMono.ttf`，自动选到 14 px（8 px 单元格内放得下）。
+- 生成逻辑改动：不再对每个字单独居中（会造成基线跳动），改为**全表统一基线**（中文用 "国" 的 ink box 定偏移，ASCII 用整组 95 个字符的 ink 范围定偏移）；阈值 96/255。
+- 墨量对比（7445 个 GB2312 字，平均点亮像素/字）：SimHei 16 px = 89.0、Noto Regular 16 = 88.0、Noto Medium = 107.1、Noto Bold = 129.3 → 选 Medium，比旧字体略粗，1 bit 屏上笔画不易断。
+- 产物尺寸与旧版一致：`cjk_glyph.bin` 238,240 B、`cjk_idx.bin` 14,890 B、`ascii.bin` 1,520 B。生成命令见 `THIRD_PARTY_NOTICES.md`。
+- 新增 `_work/tools/preview_font.py`：直接读三个 bin，按 `display.c` 的规则渲染 128×64 预览图（`python _work/tools/preview_font.py out.png`），用于换字体后目视校验。
+
+### 39.3 许可证文件
+- 根目录 `LICENSE`：MIT（Copyright (c) 2026 yt-222），只覆盖本项目自有代码。
+- `THIRD_PARTY_NOTICES.md`：列出 Noto Sans SC、Cascadia Mono（均 SIL OFL 1.1）、`components/esp_websocket_client`（Apache-2.0，保留其自带 LICENSE）、ESP-IDF（Apache-2.0）、cJSON（MIT）。
+- `licenses/OFL-1.1.txt`：OFL 1.1 全文（取自 SPDX）。
+
+### 39.4 文档脱敏
+- `README.md` 与 `PROJECT_CONTEXT.md` 中真实内网地址替换为占位符：PC `192.168.1.103` → `<PC_LAN_IP>`（3 处），板子 `192.168.1.104` / `192.168.1.114` → `<ESP32_LAN_IP>`（10 处）。示例统一用 `192.168.1.100`。
+- WiFi SSID/密码/BSSID 已在上一轮清理（`<ssid>` / `<password>` / `<ap-bssid>`）。
+
+### 39.5 提交前秘密扫描
+- 新增 `_work/tools/check_secrets.py`：7 条规则（`CONFIG_COMPANION_WIFI_PASSWORD` / `_WIFI_SSID` / `_CLOUD_API_KEY` / `_LLM_API_KEY` 非空值、Kconfig 里 password/secret/key/ssid 相关的非空 default、`sk-` 字面量、`Bearer` token），命中即以 1 退出。
+- 用法：`python _work/tools/check_secrets.py`（扫暂存区）、`--all`（扫全部跟踪文件）、或直接给文件名。
+- `--all` 结果：103 个跟踪文件全部 clean。
+- `_work/tools/install_git_hooks.py` 写入 `.git/hooks/pre-commit`（`core.hooksPath=.git/hooks`），提交时自动跑扫描；hook 本身不在仓库里，需在本机执行一次安装脚本。
+
+### 39.6 构建
+- 新字库参与构建：`companion_uart_probe.bin` = **1,349,728 B（0x149460）**，app 分区余量 57%；体积与换字体前同量级（字库大小不变）。
+- 未烧录：本轮只改资源与许可证，功能逻辑未变。
+
+### 39.7 仍未完成（用户侧）
+- 路由器 WiFi 密码尚未更换；GitHub Support 工单未提交；旧提交 `e1d5f553f552760a763a2367ca79e7691cf858f4` 仍可经 API 读取。
+- 舵机是否真转动仍未反馈（开机自检已加）。
+
+### 39.8 又一次编码教训
+- 用 PowerShell 5.1 `Get-Content` 查看 UTF-8 文档会在控制台显示成 GBK 乱码，**这只是显示问题**；本轮一度误判为文件损坏并按"双重编码"修复，反而改坏了 5 行，已用备份 `F:\dsh-cache\tmp\PROJECT_CONTEXT.bak.md` 还原。以后判断编码一律用 `read` 工具或 Python `io.open(encoding="utf-8")`。

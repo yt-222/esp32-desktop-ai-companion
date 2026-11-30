@@ -307,9 +307,9 @@ logic. Boot log on a verified run:
 ```
 I (1222) companion: Wi-Fi STA started, connecting to "<ssid>"
 I (4877) wifi:connected with <ssid>, aid = 2, channel 6, 40D, bssid = <ap-bssid>
-I (5885) companion: Wi-Fi connected: ip=192.168.1.104
+I (5885) companion: Wi-Fi connected: ip=<ESP32_LAN_IP>
 I (5885) companion: Wi-Fi AP: ssid="<ssid>" rssi=-44 dBm channel=6
-I (5915) companion: HTTP probe http://192.168.1.103:8000/ping -> status=200 length=96
+I (5915) companion: HTTP probe http://<PC_LAN_IP>:8000/ping -> status=200 length=96
 ```
 
 Two supporting changes: the app partition moved to a custom `partitions.csv`
@@ -327,7 +327,7 @@ reconnections after AP restarts.
 
 The firmware now pushes each finished recording to the LAN server right after
 streaming it over USB serial. `upload_recording()` POSTs the same 44-byte WAV
-header plus 16 kHz/16-bit mono PCM to `http://192.168.1.103:8000/upload` in 2 KB
+header plus 16 kHz/16-bit mono PCM to `http://<PC_LAN_IP>:8000/upload` in 2 KB
 chunks (firmware 942,512 B, 70% partition headroom). The serial WAV path is
 unchanged, and an offline Wi-Fi link only logs a warning.
 
@@ -594,3 +594,21 @@ enclosure.
 - **Not verified:** whether the two SG90 servos actually move (GPIO10 pan,
   GPIO11 nod). A boot-time servo sweep was added for a visual check.
 - **Bundled build:** 1,349,120 B (`0x149200`), 57% of the app partition free.
+
+## Status as of 2026-11-30 (licensing + font swap)
+
+- **Fonts replaced for licensing:** the OLED atlases in `main/assets/` are now
+  rasterised from Noto Sans SC (SIL OFL 1.1, Medium instance, 16 px) and
+  Cascadia Mono (SIL OFL 1.1, 14 px) instead of SimHei and Consolas. Bitmap
+  sizes are unchanged (238,240 / 14,890 / 1,520 bytes).
+- **Licensing:** root `LICENSE` is MIT; `THIRD_PARTY_NOTICES.md` lists the fonts,
+  `esp_websocket_client` (Apache-2.0) and ESP-IDF; `licenses/OFL-1.1.txt` holds
+  the OFL text.
+- **Docs scrubbed:** real LAN addresses in this file and `PROJECT_CONTEXT.md` are
+  replaced with `<PC_LAN_IP>` / `<ESP32_LAN_IP>`.
+- **Pre-commit secret scan:** `_work/tools/check_secrets.py` (7 rules) reports
+  103 tracked files clean; `_work/tools/install_git_hooks.py` installs it as a
+  pre-commit hook.
+- **Build (not flashed):** 1,349,728 B (`0x149460`), 57% of the app partition free.
+- **Outstanding on the user side:** rotate the Wi-Fi password and file the GitHub
+  Support removal request; the old commit `e1d5f55` is still readable by SHA.
