@@ -105,6 +105,6 @@ config COMPANION_ENABLE_MOTION
     default y
     help
         Two SG90 servos (pan GPIO10, nod GPIO11) and a 60-LED WS2812B strip
-        (data GPIO38) show what the robot is doing: idle breathing, listening
+        (data GPIO18) show what the robot is doing: idle breathing, listening
         green, thinking blue comet, warm nod while speaking, dim red when
         muted. Turn this off to build a headless board without mechanics.

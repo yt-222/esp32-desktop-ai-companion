@@ -1,5 +1,12 @@
 # ESP32 Desktop Voice Companion
 
+> New here? Read [`PROJECT_MEMORY.md`](PROJECT_MEMORY.md) first - it is the
+> single-file project memory (status, wiring, decisions, next steps).
+> Latest status (2026-11-30): repo is public under MIT; OLED font bitmaps were
+> regenerated from OFL fonts (Noto Sans SC + Cascadia Mono); secrets were scrubbed
+> and a pre-commit scanner was added. Running firmware is the 2026-11-29 build;
+> the font build (0x149460) is compiled but not flashed yet. Details: PROJECT_MEMORY.md.
+
 项目完整背景、硬件清单、已验证进度和后续开发顺序请先阅读
 [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)。
 独立交接时间线、验证矩阵和分优先级恢复步骤见 [`HANDOFF.md`](HANDOFF.md)。
