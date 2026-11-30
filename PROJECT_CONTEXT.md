@@ -1611,7 +1611,7 @@ SHA-256 `B35D4A8B61FFD5B9591DF1D967416806AD5018AC8426DEAA25347A132D66445E`。
 - `licenses/OFL-1.1.txt`：OFL 1.1 全文（取自 SPDX）。
 
 ### 39.4 文档脱敏
-- `README.md` 与 `PROJECT_CONTEXT.md` 中真实内网地址替换为占位符：PC `192.168.1.103` → `<PC_LAN_IP>`（3 处），板子 `192.168.1.104` / `192.168.1.114` → `<ESP32_LAN_IP>`（10 处）。示例统一用 `192.168.1.100`。
+- `README.md` 与 `PROJECT_CONTEXT.md` 中真实内网地址替换为占位符：PC 地址 → `<PC_LAN_IP>`（3 处），板子地址 → `<ESP32_LAN_IP>`（10 处）。示例统一用 `192.168.1.100`。
 - WiFi SSID/密码/BSSID 已在上一轮清理（`<ssid>` / `<password>` / `<ap-bssid>`）。
 
 ### 39.5 提交前秘密扫描
