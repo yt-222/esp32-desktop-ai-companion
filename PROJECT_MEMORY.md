@@ -108,7 +108,7 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 │   ├── roadmap.md        阶段进度与计划
 │   ├── images/           自制插图（wiring / state-machine / oled-preview）
 │   └── history/          PROJECT_CONTEXT.md（42 节技术日志）、HANDOFF.md、README-legacy.md
-├── tools/                20 个开发脚本（见 §11；`make_docs_images.py` 生成插图）
+├── tools/                21 个开发脚本（见 §11；`make_docs_images.py` 生成插图）
 ├── partitions.csv        自定义分区表（factory 3 MB）
 ├── sdkconfig.defaults    公开的默认配置（不含任何真实凭证）
 ├── sdkconfig             本机真实配置（Wi-Fi/密钥，**已 gitignore，永不提交**）
