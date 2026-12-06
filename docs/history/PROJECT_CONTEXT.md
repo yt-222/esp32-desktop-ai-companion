@@ -1783,3 +1783,12 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 #### 46.5 仍待观察
 - 整段合成后首响会多等约 0.5–0.8 s（等 LLM 出完整句），与"更自然"是取舍。
 - 800 ms 收口对"说到一半停顿"的人可能偏早，若误截再调 1000 ms。
+#### 46.6 语速 100 % 复测发现的自身缺陷（2026-12-06 19:36）
+- 日志 `_work\captures\20261206-193334-cloud-turn\serial.log` 四个回合里，"今天天气怎么样，要不要带伞"被 **追问过滤器**丢弃：
+  `Not a follow-up: 42 bytes within 12 s is the room talking`。原因是我把 `FOLLOWUP_MAX_BYTES` 设成 36 字节（12 个汉字），
+  正常的一句话就超了 → 已改为 **96 字节（32 字）**。
+- `face -> quiet` 实际打印的是"在听"：上一条把状态名做成数组，但 `face_mode_t` 的枚举顺序里 `FACE_HAPPY` 插在第二位，下标全部错位。
+  改为 `switch` 逐项映射（`idle/happy/think/speak/listen/quiet/sleep/ask/...`），不再依赖数组顺序。
+- 其余三个回合正常：`讲个笑话` → `Cloud TTS played: 87286 samples (5.46 s)`；`保持安静` → 出声告别 2.68 s → `Session closed on request`；
+  期间一次噪声段 ASR 返回空文本，`Cloud turn aborted: ASR returned nothing` 正确中止。
+- 构建 `0x14ADA0` = 1,355,168 B，余量 57%；提交 `8bc4ff5`。
