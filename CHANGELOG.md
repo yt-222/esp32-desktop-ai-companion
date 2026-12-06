@@ -19,6 +19,10 @@
 ## 2026-11-30
 
 ### Added
+- Session-scoped conversation: after one wake word the whole session is accepted without repeating the name;
+  only quiet / sleep modes require it.
+- 100 ms lead-in silence before every answer so the first syllable is not clipped by the I2S DMA start.
+
 - `PROJECT_MEMORY.md`：单文件项目记忆（状态 / 参数 / 问题-解法 / 决策 / 待办）
 - `AGENTS.md`：协作约定（构建环境、实机验证协议、提交规则、硬件红线）
 - `docs/`：架构、硬件、云端协议、排错、路线图五篇文档 + 两张自制插图

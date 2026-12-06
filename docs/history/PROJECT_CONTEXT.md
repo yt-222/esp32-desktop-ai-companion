@@ -1792,3 +1792,33 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 - 其余三个回合正常：`讲个笑话` → `Cloud TTS played: 87286 samples (5.46 s)`；`保持安静` → 出声告别 2.68 s → `Session closed on request`；
   期间一次噪声段 ASR 返回空文本，`Cloud turn aborted: ASR returned nothing` 正确中止。
 - 构建 `0x14ADA0` = 1,355,168 B，余量 57%；提交 `8bc4ff5`。
+
+## 47. 会话内免唤醒 + 播放起头静音垫（2026-12-06 19:55）
+
+### 47.1 用户反馈
+
+- "追问窗口 12 s / 20 s 为什么？在进入待机前都是可以不再叫的呀" —— 认为唤醒后的整段会话都应免名字。
+- "每句刚开头回复有点卡"。
+- "那几次不回我时屏幕是绿眼睛（在听）却仍不答"。
+
+### 47.2 改动
+
+- `turn_is_addressed()`：去掉 20 s 追问窗口与 96 字节上限，改为**会话内一律接受**
+  （`if (session_active && !quiet_mode && !sleeping)`，日志 `Session active: accepting without the name`）。
+  名字只在 安静态 / 休眠态 才是必需条件 —— 与"唤醒开一次会话、3 分钟无话才关"的模型一致。
+- `cloud_tts()` 播放前写入 **100 ms 静音垫**（`static int16_t lead[MIC_SAMPLE_RATE * 100 / 1000]`），
+  目的是先给 I2S DMA 灌满，避免第一个音节被"吃掉"造成的起头卡顿。
+- 删除不再使用的 `FOLLOWUP_WINDOW_US` / `FOLLOWUP_MAX_BYTES`。
+
+### 47.3 构建
+
+- `companion_uart_probe.bin` = `0x14ACE0` = 1,354,976 B，余量 57%；已烧录（`Hash of data verified`）。
+- 构建仍有 4 条 `-Wunused-function` 告警（`http_probe` / `write_wav_stream` / `upload_recording` /
+  `wifi_is_connected`，均为云端链路接管后遗留的旧路径），计为待清理项。
+
+### 47.4 待验证
+
+- 会话内连续追问不再需要叫名字；
+- 回答起头是否不再"磕一下"；
+- "绿眼睛却不答"若复现，需要该时段的 `serial.log` 定位是
+  `No speech within 3000 ms`（VAD 未起声）、`Ignored`（门禁）还是云端错误。

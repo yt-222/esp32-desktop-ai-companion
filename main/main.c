@@ -924,6 +924,11 @@ static bool cloud_tts(const char *text)
                                     (int32_t)(fade_out - i) / (int32_t)fade_out);
     }
 
+    /* 100 ms of lead-in silence: the I2S DMA gets primed before the first
+     * syllable, otherwise the first word sounds clipped / stuttered. */
+    static int16_t lead[MIC_SAMPLE_RATE * 100 / 1000];
+    speaker_write_mono(lead, sizeof(lead) / sizeof(lead[0]));
+
     uint32_t played_samples = 0;
     size_t pos = first;
     while (pos < last) {
@@ -1277,7 +1282,6 @@ static int64_t last_addressed_us;
  * on 2026-11-24 18:31 an ambient "对他的逻辑问题，别说话。" landed 25 s later and
  * got answered. */
 static int64_t last_turn_end_us;
-#define FOLLOWUP_WINDOW_US (12LL * 1000 * 1000)
 /* A real follow-up is a short phrase ("再讲一个"). Anything longer is the room
  * talking, so it has to carry the name again. 36 bytes = 12 Chinese characters. */
 #define FOLLOWUP_MAX_BYTES 96u
@@ -1382,16 +1386,10 @@ static bool turn_is_addressed(const char *text)
         last_addressed_us = esp_timer_get_time();
         return true;
     }
-    if (last_turn_end_us != 0 &&
-        esp_timer_get_time() - last_turn_end_us < FOLLOWUP_WINDOW_US) {
-        if (strlen(text) > FOLLOWUP_MAX_BYTES) {
-            ESP_LOGI(TAG,
-                     "Not a follow-up: %u bytes within %lld s is the room talking",
-                     (unsigned)strlen(text),
-                     (long long)(FOLLOWUP_WINDOW_US / 1000000));
-            return false;
-        }
-        ESP_LOGI(TAG, "Follow-up within 12 s of our reply: accepting without the name");
+    /* Inside an open session everything the wearer says is a turn: the wake
+     * word only opens the session. Only quiet / sleep modes need the name. */
+    if (session_active && !quiet_mode && !sleeping) {
+        ESP_LOGI(TAG, "Session active: accepting without the name");
         last_addressed_us = esp_timer_get_time();
         return true;
     }
