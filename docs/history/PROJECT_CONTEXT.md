@@ -1744,7 +1744,7 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 - 预览器同步重写：`tools/preview_face.py` 用同一套几何渲染 16 格 PNG。
 
 ### 45.4 构建
-`companion_uart_probe.bin` = **1,353,952 B（0x14A9E0）**，分区余量 57%。未烧录。
+`companion_uart_probe.bin` = **1,354,208 B（0x14A9E0）**，分区余量 57%。未烧录。
 
 ### 45.5 待验证
 眨眼密度、说话嘴型跟音量、切换时那一下眨眼是否自然；`docs/images/face-states.png` 已更新为 16 格新设计。
