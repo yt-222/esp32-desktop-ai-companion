@@ -1672,3 +1672,35 @@ SHA-256 `B35D4A8B61FFD5B9591DF1D967416806AD5018AC8426DEAA25347A132D66445E`。
 - 修正：`main/Kconfig.projbuild` 的 help 文案把灯带数据脚写成 GPIO38（板载 RGB），实际是 **GPIO18**（`LED_COUNT` 默认 60，本机 `sdkconfig` 为 3）。
 - 验证：重整后重新编译通过，`companion_uart_probe.bin` 仍为 **1,349,728 B（0x149460）**，分区余量 57%；`check_links` 0 断链、`check_secrets --all` clean。
 - 状态：仅文档与目录调整 + 组件裁剪，**未改固件逻辑、未烧录**；板上仍是 2026-11-29 版本，字库版 `0x149460` 待烧。
+
+## 43. 2026-12-06 换自制载板后的 OLED 偶发不亮
+
+### 43.1 现象
+用户换上焊接好的扩展板（1×22 排针载板）后：OLED 有时亮、有时不亮；冷启动时通电不亮；灯带已裁剪为 7 颗。
+
+### 43.2 网表核对（证据）
+读取 `Netlist_Schematic1_2026-12-06.tel`（59 行）：
+- `'3.3V' ; 3.3V.1 3.3V.2 3.3V.3 OLED1.1 U2.5 U4.5` → OLED VCC 接 3V3，正确；但该网络**不含** `U1.1/U1.2`（ESP32 3V3 引脚）。
+- `'$1N1648' ; H1.12 OLED1.4 U1.12`（SDA→GPIO8）、`'$1N1654' ; H1.15 OLED1.3 U1.15`（SCL→GPIO9），接线正确。
+- `'+5.0V'`（U3.15/U4.7/U5.1/H3.2/H4.2）与 `'+5V'`（U1.21/H1.21）是两个独立网络。
+- 全文无电容、无 I2C 上拉电阻。
+
+### 43.3 固件改动（`0x149710`，1,349,392 B，已烧录）
+- `main/display.c`：`scl_speed_hz` 400000 → **100000**；`display_init()` 探测 **8 次 × 100 ms**；新增 `display_watchdog_start()` + `display_watchdog_task()`（2 s 周期：未出现则重探并初始化，成功后 `display_repaint()` 重画四行；连续 8 次 I2C 写失败判定掉线并重初始化）；白屏自检只在首次初始化执行（`s_flashed`）。
+- `main/main.c`：`display_init()` 之后调用 `display_watchdog_start()`。
+- `main/Kconfig.projbuild`：`COMPANION_LED_COUNT` 默认 60 → **7**；构建副本 `sdkconfig` 中已置 `CONFIG_COMPANION_LED_COUNT=7`。
+
+### 43.4 烧录与冷启动日志（已验证部分）
+```
+I (1194) main_task: Calling app_main()
+I (2802) motion: LED self-test done (white/red/green/blue/off)
+I (4002) motion: servos pan=GPIO10 nod=GPIO11, WS2812B 7 LEDs on GPIO18
+I (4107) display: init sequence written, display should be on now
+I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
+```
+- 说明：本次冷启动**首探即通**，未触发重试分支；7 颗灯已按新配置初始化。
+- 未验证：屏幕四行内容与 7 颗灯是否全部点亮（需目视）；看门狗生效路径（需要一次失败的冷启动才能复现）。
+
+### 43.5 待办
+- 硬件：OLED VCC 并 100 nF + 10 µF；SDA/SCL 各 4.7 kΩ 到 3V3；3.3V 供电路径改短/加粗。
+- 复测：冷启动 5 次，统计首探成功率与看门狗补位次数。

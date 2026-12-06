@@ -16,6 +16,13 @@ static const char *TAG = "display";
 #define OLED_HEIGHT 64
 #define OLED_PAGES (OLED_HEIGHT / 8)
 
+/* Bus recovery knobs. The panel shares its supply with the amplifier and the
+ * servos on the carrier board, so its own power-on reset can lag behind the
+ * MCU boot: probe a few times, then keep a watchdog looking until it appears. */
+#define DISPLAY_PROBE_ATTEMPTS 8
+#define DISPLAY_WATCHDOG_MS 2000
+#define DISPLAY_ERRORS_BEFORE_REINIT 8
+
 /* Font blobs are linked in by EMBED_FILES (see main/CMakeLists.txt). */
 extern const uint8_t _binary_cjk_idx_bin_start[] asm("_binary_cjk_idx_bin_start");
 extern const uint8_t _binary_cjk_idx_bin_end[] asm("_binary_cjk_idx_bin_end");
@@ -25,9 +32,17 @@ extern const uint8_t _binary_ascii_bin_start[] asm("_binary_ascii_bin_start");
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
 static bool s_present;
+static bool s_bus_ready;
+static bool s_watchdog_started;
+static bool s_flashed;
+static uint32_t s_consecutive_write_errors;
 static uint8_t s_fb[OLED_PAGES][OLED_WIDTH];
 static uint8_t s_shadow[OLED_PAGES][OLED_WIDTH];
 static char s_lines[4][40];
+
+static bool panel_init_sequence(void);
+static void display_watchdog_task(void *arg);
+static void display_repaint(void);
 
 static void put_pixel(int x, int y, int on)
 {
@@ -48,7 +63,12 @@ static bool i2c_write(const uint8_t *data, size_t length)
     if (!s_present) {
         return false;
     }
-    return i2c_master_transmit(s_dev, data, length, 50) == ESP_OK;
+    if (i2c_master_transmit(s_dev, data, length, 50) == ESP_OK) {
+        s_consecutive_write_errors = 0;
+        return true;
+    }
+    ++s_consecutive_write_errors;
+    return false;
 }
 
 static bool oled_cmds(const uint8_t *cmds, size_t count)
@@ -250,21 +270,91 @@ bool display_init(void)
     i2c_device_config_t dev_config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = OLED_ADDR,
-        .scl_speed_hz = 400000,
+        /* 100 kHz instead of 400 kHz: the carrier board has no external I2C
+         * pull-ups, so the bus only sees the ESP32's weak internal ones plus
+         * the module's. At 400 kHz that is marginal over dupont wires and
+         * shows up as random NACKs; 100 kHz is bullet-proof and the panel
+         * only needs a few hundred bytes per update. */
+        .scl_speed_hz = 100000,
     };
     if (i2c_master_bus_add_device(s_bus, &dev_config, &s_dev) != ESP_OK) {
         ESP_LOGE(TAG, "I2C device add failed");
         return false;
     }
 
-    s_present = true; /* probe below flips it back off when absent */
-    if (i2c_master_probe(s_bus, OLED_ADDR, 50) != ESP_OK) {
-        ESP_LOGW(TAG, "no OLED at 0x%02X on SDA=%d SCL=%d", OLED_ADDR,
-                 OLED_SDA_GPIO, OLED_SCL_GPIO);
+    s_bus_ready = true;
+
+    /* The panel needs its own power-on reset before it answers on the bus.
+     * On a shared 5V/3V3 rail (amplifier inrush, servo current) that can take
+     * longer than a single probe, so retry a few times before giving up. */
+    for (int attempt = 1; attempt <= DISPLAY_PROBE_ATTEMPTS; ++attempt) {
+        s_present = true; /* probe below flips it back off when absent */
+        if (i2c_master_probe(s_bus, OLED_ADDR, 50) == ESP_OK) {
+            return panel_init_sequence();
+        }
         s_present = false;
-        return false;
+        if (attempt < DISPLAY_PROBE_ATTEMPTS) {
+            ESP_LOGW(TAG, "OLED not answering yet (attempt %d/%d)", attempt,
+                     DISPLAY_PROBE_ATTEMPTS);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
 
+    ESP_LOGW(TAG, "no OLED at 0x%02X on SDA=%d SCL=%d (will keep retrying in "
+                  "the background)",
+             OLED_ADDR, OLED_SDA_GPIO, OLED_SCL_GPIO);
+    return false;
+}
+
+void display_watchdog_start(void)
+{
+    if (s_watchdog_started) {
+        return;
+    }
+    s_watchdog_started = true;
+    xTaskCreate(display_watchdog_task, "display_wd", 3072, NULL, 2, NULL);
+}
+
+static void display_watchdog_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(DISPLAY_WATCHDOG_MS));
+        if (!s_bus_ready) {
+            continue;
+        }
+        if (!s_present) {
+            if (i2c_master_probe(s_bus, OLED_ADDR, 50) == ESP_OK) {
+                ESP_LOGI(TAG, "OLED answered on a later probe; initialising");
+                s_present = true;
+                if (panel_init_sequence()) {
+                    display_repaint(); /* restore whatever the UI last said */
+                }
+            }
+            continue;
+        }
+        /* Panel present: a burst of NACKs means it browned out or the wiring
+         * moved. Drop it so the branch above can re-initialise it. */
+        if (s_consecutive_write_errors >= DISPLAY_ERRORS_BEFORE_REINIT) {
+            ESP_LOGW(TAG, "%d consecutive I2C write errors; re-initialising",
+                     (int)s_consecutive_write_errors);
+            s_present = false;
+            s_consecutive_write_errors = 0;
+        }
+    }
+}
+/* Redraw the four stored lines after a re-initialisation. */
+static void display_repaint(void)
+{
+    for (int i = 0; i < 4; ++i) {
+        display_set_line(i, s_lines[i]);
+    }
+    memset(s_shadow, 0xFF, sizeof(s_shadow));
+    display_flush();
+}
+
+static bool panel_init_sequence(void)
+{
     /*
      * Panel families differ in how the boost converter is switched on:
      *   - SH1106 / CH1116 : 0xAD,0x8B  (DC-DC on)
@@ -318,11 +408,15 @@ bool display_init(void)
     ESP_LOGI(TAG, "init sequence written, display should be on now");
 
     /* Full-white flash: makes "panel is alive but text is invisible" and
-     * "panel shows nothing at all" distinguishable at a glance. */
-    memset(s_shadow, 0x00, sizeof(s_shadow));
-    memset(s_fb, 0xFF, sizeof(s_fb));
-    display_flush();
-    vTaskDelay(pdMS_TO_TICKS(500));
+     * "panel shows nothing at all" distinguishable at a glance. Only on the
+     * first successful init, so a later re-init does not blink the UI. */
+    if (!s_flashed) {
+        s_flashed = true;
+        memset(s_shadow, 0x00, sizeof(s_shadow));
+        memset(s_fb, 0xFF, sizeof(s_fb));
+        display_flush();
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
 
     display_clear();
     memset(s_shadow, 0xFF, sizeof(s_shadow)); /* force the next flush */

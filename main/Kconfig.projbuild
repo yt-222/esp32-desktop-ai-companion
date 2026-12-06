@@ -94,7 +94,7 @@ endmenu
 
 config COMPANION_LED_COUNT
     int "Number of WS2812B LEDs on the strip"
-    default 60
+    default 7
     range 1 300
     help
         How many pixels the data line actually drives. A cut segment may have

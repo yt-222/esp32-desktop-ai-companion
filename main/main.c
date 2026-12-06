@@ -2306,6 +2306,9 @@ void app_main(void)
         display_set_line(1, "正在连接网络");
         display_flush();
     }
+    /* Keeps probing when the panel missed its power-on reset (shared supply on
+     * the carrier board), and re-inits it after a brown-out. */
+    display_watchdog_start();
 #if SPK_SELF_TEST_ON_BOOT
     speaker_self_test();
 #endif
