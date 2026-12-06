@@ -472,10 +472,26 @@ void face_set_state(const char *state)
         }
     }
     if (next != s_mode) {
-        static const char *const names[] = {
-            "idle", "listen", "think", "speak", "quiet", "sleep",
-        };
-        ESP_LOGI(TAG, "face -> %s", names[(int)next]);
+        const char *name = "idle";
+        switch (next) {
+        case FACE_HAPPY: name = "happy"; break;
+        case FACE_THINK: name = "think"; break;
+        case FACE_SPEAK: name = "speak"; break;
+        case FACE_LISTEN: name = "listen"; break;
+        case FACE_QUIET: name = "quiet"; break;
+        case FACE_SLEEP: name = "sleep"; break;
+        case FACE_ASK: name = "ask"; break;
+        case FACE_SURPRISE: name = "surprise"; break;
+        case FACE_ANGRY: name = "angry"; break;
+        case FACE_SAD: name = "sad"; break;
+        case FACE_SHY: name = "shy"; break;
+        case FACE_SLEEPY: name = "sleepy"; break;
+        case FACE_CHARGE: name = "charge"; break;
+        case FACE_ERROR: name = "error"; break;
+        case FACE_THANKS: name = "thanks"; break;
+        default: break;
+        }
+        ESP_LOGI(TAG, "face -> %s", name);
         s_mode = next;
         /* a quick blink covers the cut between two very different faces */
         s_blink_until_us = esp_timer_get_time() + 140 * 1000;

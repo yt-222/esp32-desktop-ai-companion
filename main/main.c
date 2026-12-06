@@ -1280,7 +1280,7 @@ static int64_t last_turn_end_us;
 #define FOLLOWUP_WINDOW_US (12LL * 1000 * 1000)
 /* A real follow-up is a short phrase ("再讲一个"). Anything longer is the room
  * talking, so it has to carry the name again. 36 bytes = 12 Chinese characters. */
-#define FOLLOWUP_MAX_BYTES 36u
+#define FOLLOWUP_MAX_BYTES 96u
 
 /* Names the ASR has produced for us so far. 小诺 was heard as 小罗 on
  * 2026-11-24 17:07 and as 小鹿 at 17:15, so every 小X同学 form is accepted.
