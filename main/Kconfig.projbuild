@@ -66,7 +66,15 @@ menu "Companion robot"
 
     config COMPANION_TTS_VOICE
         string "TTS voice"
-        default "FunAudioLLM/CosyVoice2-0.5B:alex"
+        default "FunAudioLLM/CosyVoice2-0.5B:anna"
+
+    config COMPANION_TTS_SPEED
+        int "TTS speaking speed, percent of normal"
+        range 50 150
+        default 100
+        help
+            CosyVoice speaks a little fast by default; 90 % sounds calmer and
+            closer to the demo robots.
 
     config COMPANION_LLM_BASE_URL
         string "LLM base URL (empty = cloud base URL)"

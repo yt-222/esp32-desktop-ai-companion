@@ -49,7 +49,7 @@
 #define MIC_VAD_FRAME_MS 20
 #define MIC_VAD_FRAME_SAMPLES (MIC_SAMPLE_RATE * MIC_VAD_FRAME_MS / 1000)
 #define MIC_VAD_START_FRAMES 3
-#define MIC_SILENCE_DURATION_MS 900
+#define MIC_SILENCE_DURATION_MS 800
 #define MIC_SILENCE_FRAME_COUNT (MIC_SILENCE_DURATION_MS / MIC_VAD_FRAME_MS)
 #define MIC_VAD_RMS_THRESHOLD 100
 /*
@@ -100,7 +100,10 @@
  * seconds without anything being said, so background talk in the room never
  * reaches the ASR backend on its own.
  */
-#define MIC_SESSION_IDLE_SECONDS 30
+#define MIC_SESSION_IDLE_SECONDS 180
+/* Said whenever the session parks itself: after the idle timeout or when the
+ * user asks for quiet. */
+#define MIC_FAREWELL_TEXT "我去休息了，有需要随时叫我哟。"
 /* A stop phrase contains the wake name, so the ASRPRO re-fires WAKE right after
  * it. Ignore wakes for this long so "别说了" cannot reopen the microphone. */
 #define MIC_QUIET_WAKE_GUARD_MS 3000
@@ -153,6 +156,10 @@
 #define MIC_POST_PLAY_COOLDOWN_US (1200 * 1000)
 /* Playback cushion for streamed TTS: 500 ms at 16 kHz. */
 #define TTS_PREBUFFER_SAMPLES 8000
+/* One TTS answer is buffered whole so the padded silence can be trimmed
+ * and the level lifted to a fixed peak before it reaches the amp. */
+#define TTS_MAX_SAMPLES (MIC_SAMPLE_RATE * 20)
+#define TTS_PLAY_CHUNK 512
 #define SPK_SINE_BITS 10
 #define SPK_SINE_SIZE (1 << SPK_SINE_BITS)
 #define SPK_SELF_TEST_ON_BOOT 0
@@ -782,6 +789,8 @@ static bool cloud_tts(const char *text)
     cJSON_AddStringToObject(root, "voice", CONFIG_COMPANION_TTS_VOICE);
     cJSON_AddStringToObject(root, "response_format", "pcm");
     cJSON_AddNumberToObject(root, "sample_rate", 16000);
+    cJSON_AddNumberToObject(root, "speed",
+                            (double)CONFIG_COMPANION_TTS_SPEED / 100.0);
     cJSON_AddBoolToObject(root, "stream", true);
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -819,13 +828,21 @@ static bool cloud_tts(const char *text)
         return false;
     }
 
-    static uint8_t raw[1024];
-    static int16_t samples[512];
-    static int16_t prebuffer[TTS_PREBUFFER_SAMPLES];
-    size_t pending_bytes = 0;
-    size_t prebuffered = 0;
-    uint32_t played_samples = 0;
+    static int16_t *clip;
+    if (clip == NULL) {
+        clip = heap_caps_malloc(TTS_MAX_SAMPLES * sizeof(int16_t),
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (clip == NULL) {
+        ESP_LOGW(TAG, "Cloud TTS: no PSRAM for the clip buffer");
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
 
+    static uint8_t raw[1024];
+    size_t pending_bytes = 0;
+    size_t total = 0;
     while (true) {
         const int read = esp_http_client_read(client, (char *)raw + pending_bytes,
                                               (int)(sizeof(raw) - pending_bytes));
@@ -833,8 +850,7 @@ static bool cloud_tts(const char *text)
             break;
         }
         if (read == 0) {
-            /* No payload yet: the next TLS record is still on the wire. Do not
-             * mistake that for the end of the answer. */
+            /* No payload yet: the next TLS record is still on the wire. */
             if (esp_http_client_is_complete_data_received(client)) {
                 break;
             }
@@ -844,37 +860,89 @@ static bool cloud_tts(const char *text)
         pending_bytes += (size_t)read;
         const size_t whole = pending_bytes / sizeof(int16_t);
         if (whole > 0) {
-            memcpy(samples, raw, whole * sizeof(int16_t));
-            /*
-             * Hold back the first 500 ms, then always play a full prebuffer
-             * block. Playback therefore starts from a cushion instead of
-             * racing the network one 32 ms read at a time.
-             */
-            size_t done = 0;
-            while (done < whole) {
-                const size_t space = TTS_PREBUFFER_SAMPLES - prebuffered;
-                const size_t take = (whole - done) < space ? (whole - done)
-                                                          : space;
-                memcpy(prebuffer + prebuffered, samples + done,
-                       take * sizeof(int16_t));
-                prebuffered += take;
-                done += take;
-                if (prebuffered == TTS_PREBUFFER_SAMPLES) {
-                    speaker_write_mono(prebuffer, prebuffered);
-                    played_samples += (uint32_t)prebuffered;
-                    prebuffered = 0;
-                }
-            }
-            const size_t used = whole * sizeof(int16_t);
+            size_t room = TTS_MAX_SAMPLES - total;
+            size_t take = whole < room ? whole : room;
+            memcpy(clip + total, raw, take * sizeof(int16_t));
+            total += take;
+            const size_t used = take * sizeof(int16_t);
             memmove(raw, raw + used, pending_bytes - used);
             pending_bytes -= used;
         }
     }
-    if (prebuffered > 0) {
-        speaker_write_mono(prebuffer, prebuffered);
-        played_samples += (uint32_t)prebuffered;
-        prebuffered = 0;
+
+    /* CosyVoice pads every utterance with silence; playing it back verbatim is
+     * what made the speech feel stop-and-go. */
+    size_t first = 0;
+    size_t last = total;
+    while (first < last && abs((int)clip[first]) < 200) {
+        first++;
     }
+    while (last > first && abs((int)clip[last - 1]) < 200) {
+        last--;
+    }
+    if (last <= first) {
+        ESP_LOGW(TAG, "Cloud TTS: clip is silent");
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    uint32_t peak = 0;
+    for (size_t i = first; i < last; ++i) {
+        const uint32_t v = (uint32_t)abs((int)clip[i]);
+        if (v > peak) {
+            peak = v;
+        }
+    }
+    uint32_t gain_q8 = peak ? (uint32_t)((28000u << 8) / peak) : 256u;
+    if (gain_q8 < 256u) {
+        gain_q8 = 256u;
+    } else if (gain_q8 > 2048u) {
+        gain_q8 = 2048u;
+    }
+
+    const size_t count = last - first;
+    for (size_t i = 0; i < count; ++i) {
+        int32_t v = ((int32_t)clip[first + i] * (int32_t)gain_q8) >> 8;
+        if (v > 32767) {
+            v = 32767;
+        } else if (v < -32768) {
+            v = -32768;
+        }
+        clip[first + i] = (int16_t)v;
+    }
+
+    /* 10 ms fade in, 25 ms fade out: the amp clicks otherwise. */
+    const size_t fade_in = count < 160 ? count : 160;
+    for (size_t i = 0; i < fade_in; ++i) {
+        clip[first + i] = (int16_t)((int32_t)clip[first + i] * (int32_t)i / (int32_t)fade_in);
+    }
+    const size_t fade_out = count < 400 ? count : 400;
+    for (size_t i = 0; i < fade_out; ++i) {
+        const size_t k = count - fade_out + i;
+        clip[first + k] = (int16_t)((int32_t)clip[first + k] *
+                                    (int32_t)(fade_out - i) / (int32_t)fade_out);
+    }
+
+    uint32_t played_samples = 0;
+    size_t pos = first;
+    while (pos < last) {
+        size_t n = last - pos;
+        if (n > TTS_PLAY_CHUNK) {
+            n = TTS_PLAY_CHUNK;
+        }
+        speaker_write_mono(clip + pos, n);
+        played_samples += (uint32_t)n;
+        pos += n;
+    }
+
+    /* 180 ms of silence: without it the answer stops as if the line dropped. */
+    static int16_t tail[MIC_SAMPLE_RATE * 120 / 1000];
+    speaker_write_mono(tail, sizeof(tail) / sizeof(tail[0]));
+
+    ESP_LOGI(TAG, "Cloud TTS: %u samples, trimmed %u leading / %u trailing, peak %u -> gain x%.2f",
+             (unsigned)played_samples, (unsigned)first, (unsigned)(total - last),
+             (unsigned)peak, (double)gain_q8 / 256.0);
     last_playback_end_us = esp_timer_get_time();
     ui_state("在听");
     face_express("开心");
@@ -964,10 +1032,24 @@ static void stream_speak(const char *text, size_t length)
  * open. Called once the LLM stream has finished. */
 static void stream_flush_queue(void)
 {
+    /* Speak the whole answer in one request. Per-sentence requests put a TLS
+     * round trip between every clause, which is exactly what made the voice
+     * sound chopped up. */
+    static char joined[STREAM_SENTENCE_BYTES * STREAM_QUEUE_MAX];
+    size_t used = 0;
     for (size_t i = 0; i < stream_queue_used; ++i) {
-        ESP_LOGI(TAG, "Cloud says: %s", stream_queue[i]);
-        ui_line(3, stream_queue[i]);
-        cloud_tts(stream_queue[i]);
+        const size_t len = strlen(stream_queue[i]);
+        if (used + len + 1 >= sizeof(joined)) {
+            break;
+        }
+        memcpy(joined + used, stream_queue[i], len);
+        used += len;
+    }
+    joined[used] = '\0';
+    if (used > 0) {
+        ESP_LOGI(TAG, "Cloud says: %s", joined);
+        ui_line(3, joined);
+        cloud_tts(joined);
     }
     stream_queue_used = 0;
 }
@@ -1360,13 +1442,22 @@ static void cloud_turn(uint32_t frames)
          * ASRPRO also hears the name inside that phrase and fires a second
          * WAKE about a second later, which used to reopen the session and keep
          * recording (2026-11-24 18:31). A short guard swallows that echo. */
-        ESP_LOGI(TAG, "Stop requested; staying quiet until the name is called again");
+        /* "保持安静" gets the spoken good-bye; "别说了"/"闭嘴" stay silent
+         * because the whole point of those words is to stop the talking now. */
+        const bool farewell = strstr(text, "保持安静") != NULL;
+        ESP_LOGI(TAG, "Stop requested (%s); staying quiet",
+                 farewell ? "spoken good-bye" : "silent");
         stop_requested = true;
         quiet_mode = true;
         wake_guard_until_us =
             esp_timer_get_time() + (int64_t)MIC_QUIET_WAKE_GUARD_MS * 1000;
         ui_state("保持安静");
-        ui_line(3, "（已关闭）");
+        if (farewell) {
+            ui_line(3, MIC_FAREWELL_TEXT);
+            cloud_tts(MIC_FAREWELL_TEXT);
+            mark_turn_end();
+            ui_state("保持安静");
+        }
         return;
     }
 
@@ -1938,7 +2029,7 @@ static bool record_wav(void)
                         silence_frames == 1 ||
                         silence_frames == MIC_SILENCE_FRAME_COUNT) {
                         ESP_LOGI(TAG,
-                                 "VAD block=%u energy=%llu stored=%llu threshold=%llu keep=%llu silence=%u noise=%u start_rms=%u keep_rms=%u",
+                                 "VAD block=%u energy=%llu pcmE=%llu threshold=%llu keep=%llu silence=%u noise=%u start_rms=%u keep_rms=%u",
                                  (unsigned)vad_block_count,
                                  (unsigned long long)vad_energy,
                                  (unsigned long long)stored_block_energy,
@@ -2222,9 +2313,15 @@ static void run_session(void)
         ESP_LOGI(TAG,
                  "Session closed on request; microphone released, staying quiet until the name is called");
     } else {
-        ESP_LOGI(TAG, "Session closed after the idle timeout; microphone released");
+        ESP_LOGI(TAG, "Session closed after the idle timeout; saying good-bye and parking");
+        ui_state("保持安静");
+        cloud_tts(MIC_FAREWELL_TEXT);
+        quiet_mode = true;
+        mark_turn_end();
     }
-    if (!quiet_mode) {
+    if (quiet_mode) {
+        ui_state("保持安静");
+    } else {
         ui_state("待机");
     }
     ui_line(2, "");

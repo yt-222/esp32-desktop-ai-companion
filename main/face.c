@@ -472,7 +472,10 @@ void face_set_state(const char *state)
         }
     }
     if (next != s_mode) {
-        ESP_LOGI(TAG, "face -> %d", (int)next);
+        static const char *const names[] = {
+            "idle", "listen", "think", "speak", "quiet", "sleep",
+        };
+        ESP_LOGI(TAG, "face -> %s", names[(int)next]);
         s_mode = next;
         /* a quick blink covers the cut between two very different faces */
         s_blink_until_us = esp_timer_get_time() + 140 * 1000;
