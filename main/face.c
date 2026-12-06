@@ -17,6 +17,7 @@
 
 #include "display.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -100,11 +101,48 @@ static void head_outline(void)
     }
 }
 
-static void eye_open(int cx, int cy, int rx, int ry, int look_x, int look_y)
+/* The dark dot is the pupil: it drifts to a new spot every 1-3 s so the robot
+ * never looks frozen, and each state adds a small bias on top. */
+static int s_gaze_x, s_gaze_y;
+static int s_gaze_tx, s_gaze_ty;
+static int64_t s_gaze_next_ms;
+
+static void gaze_tick(int64_t ms)
+{
+    if (ms >= s_gaze_next_ms) {
+        s_gaze_next_ms = ms + 900 + (int)(esp_random() % 1700u);
+        s_gaze_tx = (int)(esp_random() % 11u) - 5;
+        s_gaze_ty = (int)(esp_random() % 11u) - 5;
+    }
+    if (s_gaze_x < s_gaze_tx) {
+        s_gaze_x++;
+    } else if (s_gaze_x > s_gaze_tx) {
+        s_gaze_x--;
+    }
+    if (s_gaze_y < s_gaze_ty) {
+        s_gaze_y++;
+    } else if (s_gaze_y > s_gaze_ty) {
+        s_gaze_y--;
+    }
+}
+
+static void eye_open(int cx, int cy, int rx, int ry, int bias_x, int bias_y)
 {
     display_ellipse(cx, cy, rx, ry, true, true);
-    /* dark highlight in the upper-left, like the reference art */
-    display_fill_rect(cx - rx / 2 - 1 + look_x, cy - ry / 2 - 1 + look_y, 3, 3, false);
+
+    int gx = s_gaze_x + bias_x;
+    int gy = s_gaze_y + bias_y;
+    if (gx < 3 - rx) {
+        gx = 3 - rx;
+    } else if (gx > rx - 3) {
+        gx = rx - 3;
+    }
+    if (gy < 3 - ry) {
+        gy = 3 - ry;
+    } else if (gy > ry - 4) {
+        gy = ry - 4;
+    }
+    display_ellipse(cx + gx, cy + gy, 2, 2, true, false);
 }
 
 static void eye_closed(int cx, int cy, int w, bool smile)
@@ -408,6 +446,7 @@ static void face_task(void *arg)
             dx = (int)(3.0f * sinf((float)t / 40.0f));
         }
 
+        gaze_tick(t);
         render(mode, t, blink, s_audio_level, dx);
         display_flush();
         vTaskDelay(pdMS_TO_TICKS(FACE_FRAME_MS));

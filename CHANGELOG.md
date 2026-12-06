@@ -23,6 +23,7 @@
 - `LICENSE`（MIT）、`licenses/OFL-1.1.txt`、`THIRD_PARTY_NOTICES.md`
 
 ### Changed
+- 表情瞳孔（眼睛里那颗黑点）改成会飘：每 1–3 s 随机换目标、每帧 1 px 逼近，范围 ±5 px（原来固定在左上角，看着像一直往左上看）
 - OLED 字库改由 Noto Sans SC（Medium 16 px）+ Cascadia Mono（14 px）栅格化，替换不可再分发的 SimHei/Consolas
 - `README.md` 重写为对外入口；旧版状态流水账移入 `docs/history/README-legacy.md`
 - `PROJECT_CONTEXT.md` → `docs/history/PROJECT_CONTEXT.md`、`HANDOFF.md` → `docs/history/HANDOFF.md`

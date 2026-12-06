@@ -84,10 +84,15 @@ def rounded_head(c):
                 c.px(cx + sx * rr * math.cos(rad), cy + sy * rr * math.sin(rad))
 
 
+GAZE = (0, 0)  # current pupil offset; render() moves it like gaze_tick() does
+
+
 def eye_open(c, cx, cy, rx=EYE_RX, ry=EYE_RY, dx=0, dy=0, look=(0, 0)):
     c.ellipse(cx + dx, cy + dy, rx, ry, filled=True)
-    # dark highlight in the upper-left of the eye
-    c.rect(cx + dx - rx // 2 - 1 + look[0], cy + dy - ry // 2 - 1 + look[1], 3, 3, False)
+    # the pupil: a 4x4 dark dot that drifts, clamped inside the eye
+    gx = max(3 - rx, min(rx - 3, GAZE[0] + look[0]))
+    gy = max(3 - ry, min(ry - 4, GAZE[1] + look[1]))
+    c.ellipse(cx + dx + gx, cy + dy + gy, 2, 2, True, False)
 
 
 def eye_closed(c, cx, cy, w=9, smile=True):
