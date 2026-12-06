@@ -2312,7 +2312,11 @@ void app_main(void)
     xTaskCreate(host_audio_task, "host_audio", 4096, NULL, 5, NULL);
 
     if (wifi_start_sta()) {
-        http_probe();
+    #if CONFIG_COMPANION_PIPELINE_STREAM
+    /* The PC server only exists in the WebSocket pipeline; probing it in the
+       cloud pipeline just burns boot time on a connection that will fail. */
+    http_probe();
+#endif
 #if CONFIG_COMPANION_PIPELINE_STREAM
         ws_start();
 #endif

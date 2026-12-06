@@ -21,7 +21,7 @@
 | [images/wiring.png](images/wiring.png) | 硬件接线总览（由 `tools/make_docs_images.py` 生成） |
 | [images/state-machine.png](images/state-machine.png) | 会话状态机与表情联动 |
 | [images/oled-preview.png](images/oled-preview.png) | OLED 四行布局预览（由 `tools/preview_font.py` 生成） |
-| [images/face-states.png](images/face-states.png) | 表情屏 8 种状态预览（由 `tools/preview_face.py` 生成） |
+| [images/face-states.png](images/face-states.png) | 表情屏 16 种状态预览（由 `tools/preview_face.py` 生成） |
 
 所有插图都由仓库内脚本生成，不含第三方版权素材；改动后重跑脚本即可更新。
 

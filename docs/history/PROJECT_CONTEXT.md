@@ -1724,3 +1724,27 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 
 ### 44.5 待验证
 烧录后看：眨眼节奏、说话嘴型是否跟声音、思考三点、休眠 z、故障摇头；以及 25 fps 下 I2C 是否稳定（400 kHz 无外部上拉，观察 `consecutive I2C write errors` 与看门狗日志）。
+## 45. 2026-12-06 表情按 16 宫格设计稿重画
+
+### 45.1 用户要求（m04919）
+用户贴了 16 种表情的设计稿（待机/开心/思考/沟通中/聆听/询问/惊讶/生气/委屈/害羞/困倦/休眠/充电/出错/感谢）并要求"重新生成表情，不太好看，要可爱点、自然点、好看点，可以去网上看别人的 OLED 表情机器人怎么设计"。
+
+### 45.2 参考
+- FluxGarage RoboEyes（Arduino/GFX）——眼睛用可配置宽高/圆角/间距的形状，配 mood（default/happy/tired/angry）与 autoblinker、idle、saccade 等动画，状态切换做平滑过渡（<https://github.com/FluxGarage/RoboEyes>、<https://blog.adafruit.com/2025/06/09/how-to-draw-smoothly-animated-robot-eyes-on-oled-displays/>）。
+- BoopFace（33 种表情、自动眨眼与环视，1 bit OLED 可用）——<https://github.com/cx-artlab/boopface>。
+- 结论：可爱感来自"大而简单的实心形状 + 少量高光 + 小道具"，而不是细线条；状态切换要遮住硬切。
+
+### 45.3 实现（`main/face.c` 重写）
+- 头部：`(5,3)-(122,60)` 圆角 13、2 px 描边（两圈偏移绘制）。
+- 眼睛：`EYE_RX 9 / EYE_RY 11` 实心椭圆 + 左上 3×3 暗高光；`eye_closed/happy/half/x/angry/sad` 各一套。
+- 嘴：`mouth_small/smile/frown/flat/oval/open`（说话按音量 2–9 px 开合）。
+- 道具：`blush()`（两颊 4 px 双线）、`sparkles()`、`question_mark()`、`sleep_z()`（三个 Z 轮播）、`bolt()`、`tear()`。
+- 16 个 `face_mode_t`；`face_set_state()` 映射 待机/在听/思考/说话/安静/休眠；`face_express()` 接受 开心/感谢/询问/惊讶/生气/委屈/害羞/困/充电/故障。
+- 状态切换与一次性表情触发时各强制一次 140 ms 眨眼（`s_blink_until_us`），遮住硬切——对应 RoboEyes 的平滑过渡思路。
+- 预览器同步重写：`tools/preview_face.py` 用同一套几何渲染 16 格 PNG。
+
+### 45.4 构建
+`companion_uart_probe.bin` = **1,353,952 B（0x14A9E0）**，分区余量 57%。未烧录。
+
+### 45.5 待验证
+眨眼密度、说话嘴型跟音量、切换时那一下眨眼是否自然；`docs/images/face-states.png` 已更新为 16 格新设计。
