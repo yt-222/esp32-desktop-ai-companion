@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "display.c" "motion.c"
+idf_component_register(SRCS "main.c" "display.c" "motion.c" "face.c"
                        INCLUDE_DIRS "."
                        REQUIRES driver esp_timer vfs esp_wifi nvs_flash esp_netif esp_event
                        esp_http_client esp_websocket_client json mbedtls

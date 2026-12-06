@@ -43,7 +43,8 @@
 | 文件 | 行数 | 职责 |
 |---|---|---|
 | `main/main.c` | 2193 | 全部主逻辑：I2S 采集、DSP 前端、VAD、会话状态机、云端三段（ASR/LLM/TTS）、OLED/灯效联动、UART 唤醒 |
-| `main/display.c` `.h` | 309 / 17 | SH1106 I2C 驱动 + 8 页帧缓冲 + 中文点阵渲染（7445 字 GB2312 + ASCII） |
+| `main/display.c` `.h` | 515 / 44 | SH1106 I2C 驱动 + 8 页帧缓冲（按页脏写）+ 绘图原语（像素/线/矩形/椭圆/字符）+ 中文点阵渲染 |
+| `main/face.c` `.h` | 330 / 26 | 表情引擎：25 fps 渲染眨眼/瞳孔飘移/说话嘴型/睡眠 z/星星/`x_x`，`face_set_state()` 与灯带舵机同源 |
 | `main/motion.c` `.h` | 434 / 25 | RMT 驱动 WS2812B、LEDC 驱动双舵机、40 Hz 状态机渲染 |
 | `main/Kconfig.projbuild` | 110 | Wi-Fi/云端/管线选择/运动开关等可配置项 |
 | `main/CMakeLists.txt` | — | 组件依赖 + `EMBED_FILES` 字库 |
@@ -56,6 +57,7 @@
 | `app_main` / `main` | 1 | 初始化、Wi-Fi、会话循环（栈已从 3584 提到 12288，防流式解析栈溢出） |
 | `host_audio` | 5 | 串口收 `PCM_BEGIN:<bytes>:<crc>` 整段播放（PC 推 PCM 调试通路，云端模式不用）；空转必须让出 ≥1 tick |
 | `motion_task` | 5 | 40 Hz 渲染灯效与舵机目标，3°/tick 限速 |
+| `face` | 3 | 25 fps 画表情帧，只推送变化的页（400 kHz 下约 3–12 ms/帧） |
 
 ### 3.3 一轮对话的数据流（CLOUD 档，当前默认）
 
@@ -79,7 +81,7 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | VAD | 20 ms/块（320 样本）；噪声底 EMA（降 >>2、升 >>6，夹 1..120）；起声 `clamp(noise×2.2, 22, 100)` RMS；维持 `clamp(noise×1.2, 14, start)`；连续 3 块起声；静音 900 ms 收尾；最短录音 6 块发声；硬上限 15 s |
 | 会话 | 唤醒延时 350 ms 开录；空闲 30 s 关麦；"保持安静"后 3 s 唤醒保护；首句免称呼；追问窗口 12 s 且 ≤36 字节；语气词（嗯/啊/哦…）直接丢弃；播完 1.2 s 冷却防自听 |
 | 灯效 | 7 颗 WS2812B（`CONFIG_COMPANION_LED_COUNT=7`）；待机暖橙呼吸 2→120/6 s；在听绿 40→190；思考蓝色彗星；说话暖白随音量 + 每句点头；保持安静暗红 22；休眠暗蓝 12；开机白红绿蓝各 400 ms |
-| OLED | 128×64，4 行 ×16 px；I2C **100 kHz**（无外部上拉时的裕度）、上电探测重试 8×100 ms、看门狗 2 s 重探并重初始化；第 1 行"小诺 <状态>"，第 2 行 IP / 提示，第 3 行识别文本，第 4 行回答 |
+| OLED | 128×64 **表情屏**（`main/face.c`，25 fps）：待机/在听/思考/说话/保持安静/休眠 六种常驻表情 + 开心/疑惑/生气/故障 一次性表情；眨眼 2.4–5 s 随机、瞳孔左右飘移、说话时嘴随音量开合；I2C **400 kHz** + 按页脏写、探测重试 8×100 ms、看门狗 2 s 重探重初始化、连续 8 次写失败自动恢复 |
 | 云端 | base `https://api.siliconflow.cn/v1`；ASR `Qwen/Qwen3-ASR-1.7B`；LLM `deepseek-ai/DeepSeek-V4-Flash`（`enable_thinking=false`、`max_tokens=120`）；TTS `FunAudioLLM/CosyVoice2-0.5B` voice `:alex`、`pcm` 16 kHz 流式 |
 
 ## 5. 实测性能
@@ -163,7 +165,7 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 
 | # | 事项 | 说明 | 负责 |
 |---|---|---|---|
-| 1 | 确认 OLED 四行 + 7 颗灯全亮 | `0x149710` 已烧，冷启动首探即通；需目视字形与灯数 | 用户看屏幕反馈 |
+| 1 | 确认表情屏 + 7 颗灯全亮 | `0x149710` 已烧，冷启动首探即通；需目视字形与灯数 | 用户看屏幕反馈 |
 | 1b | 载板补去耦与 I2C 上拉 | OLED VCC 并 100 nF+10 µF；SDA/SCL 各 4.7 kΩ 到 3.3V；3.3V 换短线 | 用户焊接 |
 | 2 | 外壳/结构 | 3D 打印或亚克力，容纳板子+喇叭+OLED+双舵机+灯带 | 用户 |
 | 3 | 打断（barge-in） | 播放中能立刻停下听新指令；真正做需要 AEC（esp-sr 或硬件回采） | 助手，需先解决 esp-sr 下载 |
@@ -195,11 +197,13 @@ ASRPRO --UART "WAKE"--> run_session() 开麦（30 s 空闲窗口）
 | 16 | `idf.py` 各种环境报错 | cmake 不在 PATH、python 环境缺 click、TMP 在 C: 盘 | 见 §12.1 的固定环境脚本 |
 | 17 | 换扩展板后 OLED 有时亮、冷启动不亮 | 载板 3.3V 轨未连 ESP32 3V3（靠外部跳线）、板上无去耦电容（功放/舵机/灯带浪涌拉垮 3.3V 使 SH1106 复位）、无 I2C 上拉而固件跑 400 kHz | 固件：I2C 100 kHz + 探测重试 8 次 + 2 s 看门狗重初始化 + 写失败自动恢复；硬件：OLED VCC 并 100 nF/10 µF、SDA/SCL 各 4.7 kΩ 到 3.3V、3.3V 改短线 |
 | 18 | 灯带只亮前 3 颗 | 裁剪后是 7 颗，而 `CONFIG_COMPANION_LED_COUNT=3` | 改 7 并重编（Kconfig 默认同步 7） |
+| 19 | OLED 上显示 IP / "启动中" 没意义 | 早期把面板当状态日志用 | 改成表情屏（`face.c`），文字只留串口；`ui_line()` 变空实现 |
 
 ## 11. 工具脚本（`tools/`）
 
 | 脚本 | 用途 |
 |---|---|
+| `preview_face.py` | 离线把 8 种表情渲染成 PNG（镜像 `face.c` 几何），改表情不必烧录即可看 |
 | `serial_wav_listener.py` | 监听串口、按 `WAV_BEGIN:<n>` 精确收 WAV、校验头/末块能量，`--exit-after-wav N` |
 | `cloud_log.py` | 复位并抓启动/对话日志，逐行打时间戳，收满回合后退出 |
 | `boot_log.py` | 复位 + 抓 25–35 s 启动日志（去 ANSI） |

@@ -42,7 +42,7 @@ static char s_lines[4][40];
 
 static bool panel_init_sequence(void);
 static void display_watchdog_task(void *arg);
-static void display_repaint(void);
+void display_present_lines(void);
 
 static void put_pixel(int x, int y, int on)
 {
@@ -238,6 +238,9 @@ void display_flush(void)
         return;
     }
     for (int page = 0; page < OLED_PAGES; ++page) {
+        if (memcmp(s_fb[page], s_shadow[page], OLED_WIDTH) == 0) {
+            continue; /* animation: only push the pages that actually moved */
+        }
         const uint8_t cmds[3] = {(uint8_t)(0xB0 | page), 0x02, 0x10};
         if (!oled_cmds(cmds, sizeof(cmds))) {
             return;
@@ -248,8 +251,8 @@ void display_flush(void)
         if (!i2c_write(buf, sizeof(buf))) {
             return;
         }
+        memcpy(s_shadow[page], s_fb[page], OLED_WIDTH);
     }
-    memcpy(s_shadow, s_fb, sizeof(s_fb));
 }
 
 bool display_init(void)
@@ -270,12 +273,12 @@ bool display_init(void)
     i2c_device_config_t dev_config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = OLED_ADDR,
-        /* 100 kHz instead of 400 kHz: the carrier board has no external I2C
-         * pull-ups, so the bus only sees the ESP32's weak internal ones plus
-         * the module's. At 400 kHz that is marginal over dupont wires and
-         * shows up as random NACKs; 100 kHz is bullet-proof and the panel
-         * only needs a few hundred bytes per update. */
-        .scl_speed_hz = 100000,
+        /* 400 kHz: the face animation needs ~40 fps. Only the pages that
+         * changed are pushed, so a typical frame is 1-4 pages (~3-12 ms).
+         * The carrier board has no external pull-ups, so add 4.7k to 3V3 for
+         * a solid bus; until then the watchdog + retries below cover the
+         * occasional NACK. */
+        .scl_speed_hz = 400000,
     };
     if (i2c_master_bus_add_device(s_bus, &dev_config, &s_dev) != ESP_OK) {
         ESP_LOGE(TAG, "I2C device add failed");
@@ -328,7 +331,7 @@ static void display_watchdog_task(void *arg)
                 ESP_LOGI(TAG, "OLED answered on a later probe; initialising");
                 s_present = true;
                 if (panel_init_sequence()) {
-                    display_repaint(); /* restore whatever the UI last said */
+                    display_present_lines(); /* restore the last text frame */
                 }
             }
             continue;
@@ -344,7 +347,7 @@ static void display_watchdog_task(void *arg)
     }
 }
 /* Redraw the four stored lines after a re-initialisation. */
-static void display_repaint(void)
+void display_present_lines(void)
 {
     for (int i = 0; i < 4; ++i) {
         display_set_line(i, s_lines[i]);
@@ -423,4 +426,90 @@ static bool panel_init_sequence(void)
     ESP_LOGI(TAG, "SH1106 128x64 ready on SDA=%d SCL=%d", OLED_SDA_GPIO,
              OLED_SCL_GPIO);
     return true;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Drawing primitives used by the face renderer (face.c).             */
+/* ------------------------------------------------------------------ */
+
+void display_pixel(int x, int y, bool on)
+{
+    put_pixel(x, y, on ? 1 : 0);
+}
+
+void display_fill_rect(int x, int y, int w, int h, bool on)
+{
+    for (int dy = 0; dy < h; ++dy) {
+        for (int dx = 0; dx < w; ++dx) {
+            put_pixel(x + dx, y + dy, on ? 1 : 0);
+        }
+    }
+}
+
+void display_hline(int x, int y, int w, bool on)
+{
+    display_fill_rect(x, y, w, 1, on);
+}
+
+void display_vline(int x, int y, int h, bool on)
+{
+    display_fill_rect(x, y, 1, h, on);
+}
+
+void display_line(int x0, int y0, int x1, int y1, bool on)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
+    dx = dx >= 0 ? dx : -dx;
+    dy = dy >= 0 ? dy : -dy;
+    int err = (dx > dy ? dx : -dy) / 2;
+    for (;;) {
+        put_pixel(x0, y0, on ? 1 : 0);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        int e2 = err;
+        if (e2 > -dx) {
+            err -= dy;
+            x0 += sx;
+        }
+        if (e2 < dy) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+void display_ellipse(int cx, int cy, int rx, int ry, bool filled, bool on)
+{
+    if (rx <= 0 || ry <= 0) {
+        return;
+    }
+    for (int dy = -ry; dy <= ry; ++dy) {
+        for (int dx = -rx; dx <= rx; ++dx) {
+            const int nx = (dx * dx * 100) / (rx * rx);
+            const int ny = (dy * dy * 100) / (ry * ry);
+            const int d = nx + ny;
+            if (filled ? (d <= 100) : (d <= 100 && d >= 52)) {
+                put_pixel(cx + dx, cy + dy, on ? 1 : 0);
+            }
+        }
+    }
+}
+
+void display_char(int x, int y, char c)
+{
+    if (c < 32 || c > 126) {
+        return;
+    }
+    const uint8_t *glyph = _binary_ascii_bin_start + (c - 32) * 16;
+    for (int row = 0; row < 16; ++row) {
+        const uint8_t bits = glyph[row];
+        for (int bit = 0; bit < 8; ++bit) {
+            if (bits & (0x80u >> bit)) {
+                put_pixel(x + bit, y + row, 1);
+            }
+        }
+    }
 }

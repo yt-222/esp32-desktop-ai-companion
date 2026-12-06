@@ -1704,3 +1704,23 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 ### 43.5 待办
 - 硬件：OLED VCC 并 100 nF + 10 µF；SDA/SCL 各 4.7 kΩ 到 3V3；3.3V 供电路径改短/加粗。
 - 复测：冷启动 5 次，统计首探成功率与看门狗补位次数。
+
+## 44. 2026-12-06 OLED 改为表情屏
+
+### 44.1 用户要求（m04707）
+"oled显示192.168.1.107和小诺，启动中有什么用，去掉。直接切换为各种表情，我这里有相关表情图片。可以表现动态效果，眨眼摇头等。"并给了 16 张参考表情（生气/睡觉/充电/低电/疑惑/兴奋/思考/故障/开机/启动/等待/申请/同意/答应/开心/难过）。
+
+### 44.2 实现
+- `main/display.c` 新增绘图原语：`display_pixel/fill_rect/hline/vline/line/ellipse/char`；`display_flush()` 改为**按页脏写**（只发变化的页）；I2C 回到 **400 kHz**（表情需要帧率，掉线由看门狗与重试兜底）。
+- 新增 `main/face.c` / `face.h`：25 fps `face_task`，六种常驻表情（待机/在听/思考/说话/保持安静/休眠）+ 四种一次性表情（开心/疑惑/生气/故障），眨眼 2.4–5 s 随机、瞳孔 sin 飘移、说话嘴型随 `face_note_audio_level()`、休眠 z 上飘、`face_shake()` 摇头。
+- `main/main.c`：`ui_state()` 改为 `face_set_state()` + `motion_set_state()`（表情/灯带/舵机同源）；`ui_line()` 变空实现（文字只进串口）；开机不再画文字，`display_init()` 成功后 `face_init()`；`speaker_write_mono()` 里同步 `face_note_audio_level(peak)`；三处钩子：连接失败→故障+摇头、ASR 空→疑惑、播完→开心 1.5 s。
+- `main/CMakeLists.txt` 加 `face.c`。
+
+### 44.3 离线预览（已验证）
+`tools/preview_face.py` 渲染 8 种状态到 `F:\dsh-cache	mpace_states.png`，并把最终版复制进 `docs/images/face-states.png`。目视检查：眼睛为 2 px 环 + r=8 瞳孔，可读；开心 `^ ^`、生气斜线、休眠闭眼、疑惑一大一小眼均符合预期。
+
+### 44.4 构建
+`companion_uart_probe.bin` = **1,353,152 B（0x14A5C0）**，分区余量 57%。**未烧录**，等用户确认。
+
+### 44.5 待验证
+烧录后看：眨眼节奏、说话嘴型是否跟声音、思考三点、休眠 z、故障摇头；以及 25 fps 下 I2C 是否稳定（400 kHz 无外部上拉，观察 `consecutive I2C write errors` 与看门狗日志）。

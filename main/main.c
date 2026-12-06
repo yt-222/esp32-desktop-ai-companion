@@ -16,6 +16,7 @@
 #include "esp_netif.h"
 #include "esp_websocket_client.h"
 #include "display.h"
+#include "face.h"
 #include "motion.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
@@ -164,27 +165,19 @@
 
 static const char *TAG = "companion";
 
-/* ---- status display (1.3" SH1106, SDA=GPIO8 SCL=GPIO9) ------------------ */
+/* ---- face on the 1.3" SH1106 (SDA=GPIO8 SCL=GPIO9) --------------------- */
 static void ui_state(const char *state)
 {
-    if (!display_present()) {
-        return;
-    }
-    char line[40];
-    snprintf(line, sizeof(line), "小诺 %s", state);
-    display_set_line(0, line);
-    display_flush();
-    /* The same label drives the servos and the LED ring. */
+    /* One label drives the OLED face, the servos and the LED ring. */
+    face_set_state(state);
     motion_set_state(state);
 }
 
 static void ui_line(int line, const char *text)
 {
-    if (!display_present()) {
-        return;
-    }
-    display_set_line(line, text);
-    display_flush();
+    /* The panel shows expressions now; words go to the serial log only. */
+    (void)line;
+    (void)text;
 }
 
 /* Set once the user says they are going to rest; from then on only an explicit
@@ -265,6 +258,7 @@ static void speaker_write_mono(const int16_t *samples, size_t frames)
         }
         /* The LED ring follows the voice while the robot talks. */
         motion_note_audio_level(peak);
+    face_note_audio_level(peak);
         size_t written = 0;
         ESP_ERROR_CHECK(i2s_channel_write(speaker_channel, speaker_stereo,
                                           batch * 2 * sizeof(int16_t),
@@ -576,7 +570,9 @@ static bool cloud_open(esp_http_client_handle_t *client, const char *url,
     esp_http_client_set_header(*client, "Authorization", auth);
     esp_http_client_set_header(*client, "Content-Type", content_type);
     if (esp_http_client_open(*client, content_length) != ESP_OK) {
-        ESP_LOGE(TAG, "cloud: cannot connect %s (free heap %u, largest internal %u)",
+        face_express("故障");
+    face_shake(400);
+    ESP_LOGE(TAG, "cloud: cannot connect %s (free heap %u, largest internal %u)",
                  url, (unsigned)esp_get_free_heap_size(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         esp_http_client_cleanup(*client);
@@ -881,6 +877,7 @@ static bool cloud_tts(const char *text)
     }
     last_playback_end_us = esp_timer_get_time();
     ui_state("在听");
+    face_express("开心");
     ESP_LOGI(TAG, "Cloud TTS played: %u samples (%.2f s)",
              (unsigned)played_samples,
              (double)played_samples / (double)MIC_SAMPLE_RATE);
@@ -1333,6 +1330,7 @@ static void cloud_turn(uint32_t frames)
     static char text[512];
     text[0] = '\0';
     if (!cloud_asr(frames, text, sizeof(text)) || text[0] == '\0') {
+        face_express("疑惑");
         ESP_LOGW(TAG, "Cloud turn aborted: ASR returned nothing");
         return;
     }
@@ -2301,10 +2299,9 @@ void app_main(void)
     speaker_init();
     motion_init();
 
+    /* Face first: the panel is the robot's face now, not a text console. */
     if (display_init()) {
-        display_set_line(0, "小诺 启动中");
-        display_set_line(1, "正在连接网络");
-        display_flush();
+        face_init();
     }
     /* Keeps probing when the panel missed its power-on reset (shared supply on
      * the carrier board), and re-inits it after a brown-out. */
