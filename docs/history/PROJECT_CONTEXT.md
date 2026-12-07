@@ -1822,3 +1822,38 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 - 回答起头是否不再"磕一下"；
 - "绿眼睛却不答"若复现，需要该时段的 `serial.log` 定位是
   `No speech within 3000 ms`（VAD 未起声）、`Ignored`（门禁）还是云端错误。
+
+## 48. 流式播放 + 叫名字打断（2026-12-07 13:06）
+
+### 48.1 改动
+
+- `cloud_tts()` 改为**流式播放**：先收 500 ms（`TTS_PREBUFFER_SAMPLES 8000`）估峰值算增益，
+  之后每读到一块就换算并写出，不再"整段下载完才播"。
+- 新增 `speaker_flush()`（disable/enable I2S 通道丢 DMA 缓冲）与 `speaking` / `speak_abort` 两个状态。
+- 会话不再阻塞在 UART 读取里：新增 `session_task` + `session_sem`，`app_main` 的 UART 循环只负责解析
+  唤醒帧；唤醒时若 `speaking` 为真则置 `speak_abort`，播放循环立刻退出并 flush，
+  于是"叫名字即打断"成立（ASRPRO 硬件识别，不受喇叭回声影响，不需要 AEC）。
+- 会话中重复唤醒只记 `Wake word ignored: the session is already open`，不再嵌套开会话。
+
+### 48.2 实机验证（`_work\captures\20261207-130246-cloud-turn\serial.log`）
+
+```
+ 29.8 s  WAKE → Session open → face -> listen
+ 32.0 s  Capture complete: frames=28800 (1.80 s) → Cloud heard: 啊，笑话。
+ 34.9 s  Cloud says: 给你讲个：为什么程序员分不清万圣节和圣诞节？…
+ 35.87 s motion: state -> 说话（开始播放）
+ 39.54 s 57 41 4b 45 → Wake word while speaking: cutting the answer short
+ 39.69 s Playback aborted: the wake word arrived while speaking
+ 39.89 s Recording up to 15 seconds（立刻回到听）
+ 42.6 s  Cloud heard: 和圣诞。→ 回答 → Cloud TTS streamed: 73255 samples, prebuffer 8192, gain x5.30
+133.8 s  Cloud heard: 保持安静 → 告别 → Session closed on request
+```
+
+- **打断已验证**：回答在 35.9 s 起播，39.5 s 被唤醒词截断（原本 4.6 s 的回答只放了约 3.7 s）。
+- **流式播放已验证**：每轮日志出现 `Cloud TTS streamed: … prebuffer 8192 …`，不再是整段下载。
+- 会话中重复唤醒（111.3 s）被正确忽略。
+
+### 48.3 待改进
+
+- 说完到出声仍约 3.8 s：ASR 1.6 s + LLM 1.6 s + TTS 首包 0.9 s，瓶颈已移到云端往返与识别，
+  下一步是 keep-alive 连接复用、上行流式、以及 esp-sr AFE（见 `docs/why-xiaozhi-feels-fluid.md`）。

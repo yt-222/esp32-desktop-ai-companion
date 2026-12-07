@@ -205,6 +205,9 @@ static int16_t speaker_stereo[SPK_CHUNK_FRAMES * 2];
  * microphone hears the tail of our own reply, which used to start another turn
  * 0.8 s later (measured 2026-11-24 16:48: "不写注释。"). */
 static volatile int64_t last_playback_end_us;
+static volatile bool speaking;
+static volatile bool speak_abort;
+static SemaphoreHandle_t session_sem;
 
 static void speaker_build_sine_table(void)
 {
@@ -248,6 +251,18 @@ static void speaker_init(void)
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(speaker_channel, &standard_config));
     ESP_ERROR_CHECK(i2s_channel_enable(speaker_channel));
+}
+
+/* Drop whatever is still queued in the I2S DMA: used when a wake word cuts an
+ * answer short, otherwise the buffered ~1 s keeps playing. */
+static void speaker_flush(void)
+{
+    if (speaker_channel == NULL) {
+        return;
+    }
+    i2s_channel_disable(speaker_channel);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    i2s_channel_enable(speaker_channel);
 }
 
 static void speaker_write_mono(const int16_t *samples, size_t frames)
@@ -872,6 +887,8 @@ static bool cloud_tts(const char *text)
         esp_http_client_cleanup(client);
         return false;
     }
+    speaking = true;
+    speak_abort = false;
 
     /* Streaming playback. Xiaozhi plays 60 ms Opus frames as they arrive; we
      * used to download the whole clip before the first sample, which is where
@@ -899,7 +916,7 @@ static bool cloud_tts(const char *text)
     static int16_t lead[MIC_SAMPLE_RATE * 100 / 1000];
     static int16_t tail[MIC_SAMPLE_RATE * 120 / 1000];
 
-    while (staged < TTS_PREBUFFER_SAMPLES) {
+    while (staged < TTS_PREBUFFER_SAMPLES && !speak_abort) {
         const int got = tts_read_samples(client, raw, &pending_bytes,
                                          stage + staged, 512);
         if (got <= 0) {
@@ -908,6 +925,7 @@ static bool cloud_tts(const char *text)
         staged += (size_t)got;
     }
     if (staged == 0) {
+        speaking = false;
         ESP_LOGW(TAG, "Cloud TTS: no audio in the response");
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
@@ -941,7 +959,7 @@ static bool cloud_tts(const char *text)
     speaker_write_mono(stage + first, head);
     played += (uint32_t)head;
 
-    while (true) {
+    while (!speak_abort) {
         const int got = tts_read_samples(client, raw, &pending_bytes, stage, 512);
         if (got <= 0) {
             break;
@@ -951,7 +969,18 @@ static bool cloud_tts(const char *text)
         played += (uint32_t)got;
     }
 
+    if (speak_abort) {
+        speaker_flush();
+        speaking = false;
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        ESP_LOGW(TAG, "Playback aborted: the wake word arrived while speaking");
+        ui_state("在听");
+        return false;
+    }
+
     speaker_write_mono(tail, sizeof(tail) / sizeof(tail[0]));
+    speaking = false;
 
     ESP_LOGI(TAG, "Cloud TTS streamed: %u samples, prebuffer %u, peak %u -> gain x%.2f",
              (unsigned)played, (unsigned)staged, (unsigned)peak,
@@ -2334,6 +2363,18 @@ static void run_session(void)
     ui_line(2, "");
 }
 
+/* Sessions run in their own task so the UART keeps being read while the robot
+ * is talking; that is what makes "call its name to interrupt" possible. */
+static void session_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        if (xSemaphoreTake(session_sem, portMAX_DELAY) == pdTRUE) {
+            run_session();
+        }
+    }
+}
+
 static void process_uart_byte(uint8_t byte, uint8_t *match_length)
 {
     static const char wake_token[] = "WAKE";
@@ -2352,13 +2393,24 @@ static void process_uart_byte(uint8_t byte, uint8_t *match_length)
                 quiet_mode = false;
                 ESP_LOGI(TAG, "Wake name heard; leaving quiet mode");
             }
+            if (speaking) {
+                ESP_LOGI(TAG, "Wake word while speaking: cutting the answer short");
+                speak_abort = true;
+                return;
+            }
+            if (session_active) {
+                ESP_LOGI(TAG, "Wake word ignored: the session is already open");
+                return;
+            }
             ESP_LOGI(TAG, "ASR wake event accepted; recording starts in %d ms",
                      MIC_WAKE_RESPONSE_DELAY_MS);
 #if CONFIG_COMPANION_PIPELINE_STREAM
             ws_send_text("{\"type\":\"listen\",\"state\":\"start\"}");
 #endif
             vTaskDelay(pdMS_TO_TICKS(MIC_WAKE_RESPONSE_DELAY_MS));
-            run_session();
+            if (session_sem != NULL) {
+                xSemaphoreGive(session_sem);
+            }
         }
     } else {
         *match_length = (byte == (uint8_t)wake_token[0]) ? 1 : 0;
@@ -2414,6 +2466,8 @@ void app_main(void)
     speaker_self_test();
 #endif
     xTaskCreate(host_audio_task, "host_audio", 4096, NULL, 5, NULL);
+    session_sem = xSemaphoreCreateBinary();
+    xTaskCreate(session_task, "session", 8192, NULL, 4, NULL);
 
     if (wifi_start_sta()) {
     #if CONFIG_COMPANION_PIPELINE_STREAM

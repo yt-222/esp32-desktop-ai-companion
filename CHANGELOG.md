@@ -23,6 +23,8 @@
   (previously the whole clip had to arrive before the first sample).
 
 ### Added
+- Barge-in: saying the wake word while the robot is talking cuts the answer immediately
+  (the wake word is recognised by the ASRPRO module, so no AEC is needed).
 - Session-scoped conversation: after one wake word the whole session is accepted without repeating the name;
   only quiet / sleep modes require it.
 - 100 ms lead-in silence before every answer so the first syllable is not clipped by the I2S DMA start.
