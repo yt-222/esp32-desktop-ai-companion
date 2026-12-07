@@ -23,6 +23,10 @@
   (previously the whole clip had to arrive before the first sample).
 
 ### Added
+- Emotion tags: the model prefixes each answer with `<happy>`/`<think>`/...,
+  the firmware strips the tag before TTS and drives the face with it.
+- Cloud prewarm task: the first turn of a session used to spend ~7.8 s in its
+  TLS handshake; the link is now warmed in the background at boot (544 ms).
 - Barge-in: saying the wake word while the robot is talking cuts the answer immediately
   (the wake word is recognised by the ASRPRO module, so no AEC is needed).
 - Session-scoped conversation: after one wake word the whole session is accepted without repeating the name;

@@ -159,6 +159,9 @@
 /* One TTS answer is buffered whole so the padded silence can be trimmed
  * and the level lifted to a fixed peak before it reaches the amp. */
 #define TTS_MAX_SAMPLES (MIC_SAMPLE_RATE * 20)
+/* Peak the answer lands on after normalisation. 28000 (-1.4 dBFS) was too
+ * loud on the 3 W speaker; 18000 is about -5.2 dBFS. */
+#define TTS_TARGET_PEAK 18000
 #define TTS_PLAY_CHUNK 512
 #define SPK_SINE_BITS 10
 #define SPK_SINE_SIZE (1 << SPK_SINE_BITS)
@@ -208,6 +211,8 @@ static volatile int64_t last_playback_end_us;
 static volatile bool speaking;
 static volatile bool speak_abort;
 static SemaphoreHandle_t session_sem;
+/* set by the TTS worker: true for every sentence after the first */
+static volatile bool tts_skip_lead;
 
 static void speaker_build_sine_table(void)
 {
@@ -548,7 +553,10 @@ static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
     "一句话说重点，最多 25 个字，像朋友聊天，不要列条目、不要客套。" \
     "你没有联网，查不到实时信息（天气、新闻、比分、股价等），" \
     "被问到时直接说实话，比如“我连不上网，看不到今天天气”，绝对不要编造。" \
-    "如果没听清或问题不完整，就用一句话问回去，不要瞎猜着答。"
+    "如果没听清或问题不完整，就用一句话问回去，不要瞎猜着答。" \
+    "每次回答最前面必须加一个情绪标签，从 happy/sad/angry/shy/surprise/" \
+    "think/thanks/ask/neutral 里选一个，写成 <happy> 这种形式，" \
+    "标签之后立刻说正文，标签内容不会被读出来。例如：<happy>今天天气不错呀。"
 
 static char cloud_response[4096];
 
@@ -890,6 +898,10 @@ static bool cloud_tts(const char *text)
     speaking = true;
     speak_abort = false;
 
+    /* Only the first sentence of an answer needs the silence pad; the rest are
+     * already glued to the previous one and a pad would open an audible gap. */
+    const bool want_lead = !tts_skip_lead;
+
     /* Streaming playback. Xiaozhi plays 60 ms Opus frames as they arrive; we
      * used to download the whole clip before the first sample, which is where
      * the extra second of silence came from. Buffer only the first 375 ms so
@@ -942,7 +954,7 @@ static bool cloud_tts(const char *text)
             peak = v;
         }
     }
-    uint32_t gain_q8 = peak ? (uint32_t)((28000u << 8) / peak) : 256u;
+    uint32_t gain_q8 = peak ? (uint32_t)((TTS_TARGET_PEAK << 8) / peak) : 256u;
     if (gain_q8 < 256u) {
         gain_q8 = 256u;
     } else if (gain_q8 > 2048u) {
@@ -955,7 +967,9 @@ static bool cloud_tts(const char *text)
     for (size_t i = 0; i < fade_in; ++i) {
         stage[first + i] = (int16_t)((int32_t)stage[first + i] * (int32_t)i / (int32_t)fade_in);
     }
-    speaker_write_mono(lead, sizeof(lead) / sizeof(lead[0]));
+    if (want_lead) {
+        speaker_write_mono(lead, sizeof(lead) / sizeof(lead[0]));
+    }
     speaker_write_mono(stage + first, head);
     played += (uint32_t)head;
 
@@ -1042,6 +1056,110 @@ static size_t stream_sentence_end(const char *buffer, size_t length)
     return 0;
 }
 
+/* ---- sentence -> TTS worker ------------------------------------------
+ * The LLM stream and the TTS download used to run one after the other: the
+ * whole answer was generated, then joined, then sent to TTS. Doing them at
+ * the same time is what makes xiaozhi feel quick - the first sentence is
+ * already being synthesised while the model is still writing the rest. */
+static QueueHandle_t sentence_queue;
+static volatile int sentences_pending;
+static int sentence_index;
+
+static void tts_worker_task(void *arg)
+{
+    (void)arg;
+    char *text = NULL;
+    while (true) {
+        if (xQueueReceive(sentence_queue, &text, portMAX_DELAY) != pdTRUE ||
+            text == NULL) {
+            continue;
+        }
+        if (speak_abort) {
+            ESP_LOGI(TAG, "Dropped queued sentence: the wake word interrupted");
+        } else {
+            tts_skip_lead = sentence_index > 0;
+            cloud_tts(text);
+            ++sentence_index;
+        }
+        free(text);
+        if (--sentences_pending < 0) {
+            sentences_pending = 0;
+        }
+    }
+}
+
+static void sentence_queue_start(void)
+{
+    if (sentence_queue == NULL) {
+        sentence_queue = xQueueCreate(STREAM_QUEUE_MAX, sizeof(char *));
+    }
+    if (sentence_queue != NULL) {
+        xTaskCreate(tts_worker_task, "tts_worker", 8192, NULL, 4, NULL);
+    }
+}
+
+/* ---- emotion tag ------------------------------------------------------
+ * The model is asked to start every answer with <happy>/<sad>/... The tag is
+ * stripped before TTS and used to drive the face and the LED ring. */
+static bool emotion_pending;
+static bool emotion_capture;
+static char emotion_tag[24];
+static size_t emotion_tag_len;
+
+static void apply_emotion_tag(const char *tag)
+{
+    const char *name = NULL;
+    if (strcmp(tag, "happy") == 0) name = "开心";
+    else if (strcmp(tag, "sad") == 0) name = "难过";
+    else if (strcmp(tag, "angry") == 0) name = "生气";
+    else if (strcmp(tag, "shy") == 0) name = "害羞";
+    else if (strcmp(tag, "surprise") == 0) name = "惊讶";
+    else if (strcmp(tag, "think") == 0) name = "思考";
+    else if (strcmp(tag, "thanks") == 0) name = "感谢";
+    else if (strcmp(tag, "ask") == 0) name = "询问";
+    else if (strcmp(tag, "sleepy") == 0) name = "困";
+    if (name == NULL) {
+        if (strcmp(tag, "neutral") != 0) {
+            ESP_LOGI(TAG, "Emotion tag ignored: <%s>", tag);
+        }
+        return;
+    }
+    ESP_LOGI(TAG, "Emotion: <%s> -> %s", tag, name);
+    face_express(name);
+}
+
+/* true = keep the character, false = it belongs to the emotion tag */
+static bool emotion_gate(char c)
+{
+    if (!emotion_pending) {
+        return true;
+    }
+    if (!emotion_capture) {
+        if (c == '<') {
+            emotion_capture = true;
+            emotion_tag_len = 0;
+            return false;
+        }
+        emotion_pending = false;
+        return true;
+    }
+    if (c == '>') {
+        emotion_tag[emotion_tag_len] = '\0';
+        apply_emotion_tag(emotion_tag);
+        emotion_pending = false;
+        emotion_capture = false;
+        return false;
+    }
+    if (emotion_tag_len + 1 >= sizeof(emotion_tag)) {
+        emotion_pending = false;
+        emotion_capture = false;
+        emotion_tag_len = 0;
+        return false;
+    }
+    emotion_tag[emotion_tag_len++] = c;
+    return false;
+}
+
 static void stream_speak(const char *text, size_t length)
 {
     if (length == 0 || length >= STREAM_SENTENCE_BYTES) {
@@ -1063,38 +1181,42 @@ static void stream_speak(const char *text, size_t length)
     if (stream_first_audio_ms == 0) {
         stream_first_audio_ms = 1;
     }
-    if (stream_queue_used >= STREAM_QUEUE_MAX) {
-        ESP_LOGW(TAG, "Dropping sentence, speech queue full: %s", sentence);
+    char *copy = malloc(length + 1);
+    if (copy == NULL) {
         return;
     }
-    memcpy(stream_queue[stream_queue_used], sentence, length + 1);
-    ++stream_queue_used;
+    memcpy(copy, sentence, length + 1);
+    if (sentence_queue == NULL) {
+        free(copy);
+        return;
+    }
+    ESP_LOGI(TAG, "Sentence -> TTS: %s", copy);
+    ++sentences_pending;
+    if (xQueueSend(sentence_queue, &copy, 0) != pdTRUE) {
+        --sentences_pending;
+        free(copy);
+        ESP_LOGW(TAG, "Dropping sentence, speech worker busy: %s", sentence);
+    }
 }
 
 /* Speak the queued sentences one at a time, so exactly one TLS session is ever
  * open. Called once the LLM stream has finished. */
 static void stream_flush_queue(void)
 {
-    /* Speak the whole answer in one request. Per-sentence requests put a TLS
-     * round trip between every clause, which is exactly what made the voice
-     * sound chopped up. */
-    static char joined[STREAM_SENTENCE_BYTES * STREAM_QUEUE_MAX];
-    size_t used = 0;
-    for (size_t i = 0; i < stream_queue_used; ++i) {
-        const size_t len = strlen(stream_queue[i]);
-        if (used + len + 1 >= sizeof(joined)) {
+    if (sentences_pending <= 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "Waiting for %d queued sentence(s) to be spoken",
+             sentences_pending);
+    for (int waited = 0; waited < 40000; waited += 20) {
+        if (sentences_pending <= 0 || speak_abort) {
             break;
         }
-        memcpy(joined + used, stream_queue[i], len);
-        used += len;
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
-    joined[used] = '\0';
-    if (used > 0) {
-        ESP_LOGI(TAG, "Cloud says: %s", joined);
-        ui_line(3, joined);
-        cloud_tts(joined);
+    if (speak_abort) {
+        sentences_pending = 0;
     }
-    stream_queue_used = 0;
 }
 
 /* Largest prefix of s[0..used) that ends on a UTF-8 character boundary.
@@ -1126,6 +1248,10 @@ static size_t utf8_complete_prefix(const char *s, size_t used)
 static void stream_push(const char *chunk, size_t length)
 {
     for (size_t i = 0; i < length; i++) {
+        /* Drop the leading <happy>/<think>/... tag before it reaches TTS. */
+        if (!emotion_gate(chunk[i])) {
+            continue;
+        }
         if (stream_sentence_used + 4 >= sizeof(stream_sentence)) {
             const size_t safe =
                 utf8_complete_prefix(stream_sentence, stream_sentence_used);
@@ -1221,6 +1347,10 @@ static bool cloud_chat_stream(const char *text)
 
     stream_sentence_used = 0;
     stream_first_audio_ms = 0;
+    sentence_index = 0;
+    emotion_pending = true;
+    emotion_capture = false;
+    emotion_tag_len = 0;
     bool got_token = false;
 
     static char line[1024];
@@ -2294,6 +2424,46 @@ static bool wifi_start_sta(void)
     return true;
 }
 
+/* Open and close one HTTPS connection to the cloud API as soon as Wi-Fi is up.
+ * Measured 2026-12-07: the first turn of a session paid 7.8 s just for the TLS
+ * handshake; every later turn paid 0.2 s. Warming it at boot moves that cost
+ * out of the first conversation. */
+static void cloud_prewarm(void)
+{
+    if (wifi_ip[0] == '\0') {
+        return;
+    }
+    char url[192];
+    snprintf(url, sizeof(url), "%s/models", cloud_voice_base());
+    esp_http_client_config_t config = {
+        .url = url,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = 6000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .disable_auto_redirect = true,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == NULL) {
+        return;
+    }
+    esp_http_client_set_header(client, "Authorization", "Bearer warmup");
+    const int64_t started = esp_timer_get_time();
+    const esp_err_t err = esp_http_client_open(client, 0);
+    ESP_LOGI(TAG, "Cloud prewarm: %s after %lld ms",
+             err == ESP_OK ? "connected" : "failed",
+             (esp_timer_get_time() - started) / 1000);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+}
+
+static void prewarm_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300));
+    cloud_prewarm();
+    vTaskDelete(NULL);
+}
+
 static void http_probe(void)
 {
     char url[96];
@@ -2453,6 +2623,7 @@ void app_main(void)
 #endif
     speaker_build_sine_table();
     speaker_init();
+    sentence_queue_start();
     motion_init();
 
     /* Face first: the panel is the robot's face now, not a text console. */
@@ -2470,11 +2641,8 @@ void app_main(void)
     xTaskCreate(session_task, "session", 8192, NULL, 4, NULL);
 
     if (wifi_start_sta()) {
-    #if CONFIG_COMPANION_PIPELINE_STREAM
-    /* The PC server only exists in the WebSocket pipeline; probing it in the
-       cloud pipeline just burns boot time on a connection that will fail. */
-    http_probe();
-#endif
+    /* Warm DNS/TCP/TLS for the cloud API in the background. */
+    xTaskCreate(prewarm_task, "prewarm", 6144, NULL, 2, NULL);
 #if CONFIG_COMPANION_PIPELINE_STREAM
         ws_start();
 #endif

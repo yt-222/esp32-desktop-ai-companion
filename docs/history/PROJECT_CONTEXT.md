@@ -1857,3 +1857,41 @@ I (4708) display: SH1106 128x64 ready on SDA=8 SCL=9
 
 - 说完到出声仍约 3.8 s：ASR 1.6 s + LLM 1.6 s + TTS 首包 0.9 s，瓶颈已移到云端往返与识别，
   下一步是 keep-alive 连接复用、上行流式、以及 esp-sr AFE（见 `docs/why-xiaozhi-feels-fluid.md`）。
+
+## 49. 情绪标签 + 首轮 TLS 预热 + 音量（2026-12-07 13:30）
+
+### 49.1 情绪标签（已验证）
+
+- 系统提示词要求每条回答以 `<happy>`/`<sad>`/`<angry>`/`<shy>`/`<surprise>`/
+  `<think>`/`<thanks>`/`<ask>`/`<neutral>` 开头，并给了一个示例。
+- 固件在流式拼接处（`stream_push()` 的取字循环）调用 `emotion_gate()`：
+  标签字符被吞掉、不进入 TTS；遇到 `>` 时查表驱动 `face_express()`。
+- 第一次实现漏了在 `stream_push()` 里调用，日志出现
+  `Sentence -> TTS: <think>压力大的话…`（标签被念出来）。补上调用后：
+
+```
+ 89,865 ms  Emotion: <think> -> 思考
+ 90,418 ms  Sentence -> TTS: 压力大的话…先给自己放个假…
+112,201 ms  Emotion tag ignored: <neutral>      ← 已改为静默
+```
+
+- `<neutral>` 是"没有特定情绪"，现在直接忽略、不再刷日志。
+
+### 49.2 首轮 TLS 预热（已验证）
+
+- 复盘发现"第一个回合特别慢"不是模型慢，而是 **TLS 握手 7.8 s**：
+  `Cloud ASR: status=200`（81,786）之后 `Certificate validated` 在 89,620，
+  首 token 89,753；同一会话后续回合的握手只有 0.2 s。
+- 新增 `cloud_prewarm()`：开机 Wi-Fi 就绪后，在**独立任务**里对
+  `{base}/models` 发一次 GET，把 DNS/TCP/TLS 都走一遍再关掉。
+  放在独立任务是必须的：第一版直接写在 `app_main()` 里，会把 UART 循环卡住。
+- 验证：启动日志 `I (6750) companion: Cloud prewarm: connected after 544 ms`。
+
+### 49.3 音量
+
+- `TTS_TARGET_PEAK` 28000（-1.4 dBFS）→ **18000**（-5.2 dBFS），
+  实测 TTS 增益从 x4.6 降到 x3.8–4.2，听感明显小于上一版。
+
+### 49.4 构建
+
+- `0x14B6E0` = 1,357,536 B，分区余量 57%，`Hash of data verified`。

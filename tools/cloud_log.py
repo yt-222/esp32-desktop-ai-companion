@@ -72,6 +72,7 @@ def main() -> int:
                     if "Always-listen mode" in text or "Calling app_main" in text:
                         booted = True
                     if booted and ("Cloud TTS played" in text or
+                    "Cloud TTS streamed" in text or
                                    "Cloud turn aborted" in text):
                         turns += 1
     print(f"RESULT=turns={turns} log={log_path}", flush=True)
