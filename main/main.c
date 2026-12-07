@@ -2042,6 +2042,9 @@ static bool record_wav(void)
     uint32_t vad_voiced_blocks = 0;
     uint64_t vad_energy = 0;
     bool speech_started = false;
+    uint32_t first_voiced_frame = 0;
+    uint32_t last_voiced_frame = 0;
+    bool voiced_seen = false;
     bool silence_stop = false;
     bool no_speech_abort = false;
     uint32_t vad_noise_rms = 0;
@@ -2186,6 +2189,12 @@ static bool record_wav(void)
                                                   : vad_threshold_energy);
                 if (above_threshold) {
                     ++vad_voiced_blocks;
+                    if (!voiced_seen) {
+                        voiced_seen = true;
+                        first_voiced_frame =
+                            captured_frames - MIC_VAD_FRAME_SAMPLES;
+                    }
+                    last_voiced_frame = captured_frames;
                 }
                 if (!speech_started && settled) {
                     /* Everything before the first voiced block is noise by
@@ -2323,6 +2332,30 @@ static bool record_wav(void)
     } else if (!speech_started) {
         ESP_LOGI(TAG, "No speech detected before recording stopped");
     }
+    /* Upload only the spoken region: the recording starts ~350 ms after the
+     * wake word and ends with a 600 ms silence tail, so trimming saves roughly
+     * a third of the payload (and of the TLS upload time). 50/100 ms margins
+     * keep the first and last phoneme intact. */
+    if (speech_started && voiced_seen && last_voiced_frame > first_voiced_frame) {
+        const uint32_t lead_margin = MIC_SAMPLE_RATE / 20;  /* 50 ms */
+        const uint32_t tail_margin = MIC_SAMPLE_RATE / 10;  /* 100 ms */
+        const uint32_t start =
+            first_voiced_frame > lead_margin ? first_voiced_frame - lead_margin
+                                             : 0u;
+        uint32_t end = last_voiced_frame + tail_margin;
+        if (end > captured_frames) {
+            end = captured_frames;
+        }
+        if (start < end) {
+            const uint32_t kept = end - start;
+            memmove(pcm_samples, pcm_samples + start,
+                    (size_t)kept * sizeof(int16_t));
+            ESP_LOGI(TAG, "Trimmed audio: dropped %u leading + %u trailing frames",
+                     (unsigned)start, (unsigned)(captured_frames - end));
+            captured_frames = kept;
+        }
+    }
+
     ui_state("思考中");
     ESP_LOGI(TAG, "Capture complete: frames=%u, PCM bytes=%u",
              (unsigned)captured_frames,
