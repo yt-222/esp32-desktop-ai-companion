@@ -6,6 +6,7 @@
 
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_tls.h"
 #include "lwip/sockets.h"
 
@@ -227,6 +228,7 @@ int ka_post(ka_conn_t *conn, const char *host, int port, const char *path,
         return -1;
     }
 
+    const int64_t request_us = esp_timer_get_time();
     if (ka_write_all(conn, head, (size_t)head_len) != 0 ||
         (body_length > 0 && ka_write_all(conn, body, body_length) != 0)) {
         ESP_LOGW(TAG, "write failed, dropping the connection");
@@ -249,6 +251,8 @@ int ka_post(ka_conn_t *conn, const char *host, int port, const char *path,
         return -1;
     }
     conn->status = status;
+    ESP_LOGI(TAG, "response %d after %lld ms (%s)", status,
+             (long long)((esp_timer_get_time() - request_us) / 1000), path);
 
     const char *transfer = ka_header_value(header, "Transfer-Encoding");
     const char *length_header = ka_header_value(header, "Content-Length");

@@ -963,6 +963,8 @@ static void tts_stream_start(tts_stream_t *s)
     speaker_write_mono(s->stage + first, head);
     s->played += (uint32_t)head;
     s->started = true;
+    ESP_LOGI(TAG, "Cloud TTS first audio: prebuffer %u samples, gain x%.2f",
+             (unsigned)s->staged, (double)gain_q8 / 256.0);
 }
 
 static void tts_feed(tts_stream_t *s, const int16_t *samples, size_t count)
@@ -1006,7 +1008,7 @@ static bool tts_chunk_cb(const uint8_t *data, size_t length, void *ctx)
             pairs = 512u;
         }
         if (pairs > 0) {
-            int16_t samples[512];
+            static int16_t samples[512];
             for (size_t i = 0; i < pairs; ++i) {
                 samples[i] = (int16_t)((uint16_t)s->raw[2u * i] |
                                        ((uint16_t)s->raw[2u * i + 1u] << 8));
@@ -1215,7 +1217,10 @@ static void sentence_queue_start(void)
         sentence_queue = xQueueCreate(STREAM_QUEUE_MAX, sizeof(char *));
     }
     if (sentence_queue != NULL) {
-        xTaskCreate(tts_worker_task, "tts_worker", 8192, NULL, 4, NULL);
+        /* 16 KB: this task runs cloud_tts(), which reaches into ka_post() and its
+ * body callback (mbedTLS + cJSON + the sample staging buffer). 8 KB
+ * overflowed the moment the first sentence started playing. */
+    xTaskCreate(tts_worker_task, "tts_worker", 16384, NULL, 4, NULL);
     }
 }
 
