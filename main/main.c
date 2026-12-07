@@ -151,11 +151,13 @@
 #define SPK_I2S_DOUT_GPIO 17
 #define SPK_SAMPLE_RATE MIC_SAMPLE_RATE
 #define SPK_CHUNK_FRAMES 256
+/* 8 x 1024 frames of DMA plus a little slack. */
+#define SPK_DRAIN_MS 560
 /* Stay deaf for this long after our own reply, so room echo cannot trigger a
  * new turn. */
 #define MIC_POST_PLAY_COOLDOWN_US (1200 * 1000)
 /* Playback cushion for streamed TTS: 500 ms at 16 kHz. */
-#define TTS_PREBUFFER_SAMPLES 8000
+#define TTS_PREBUFFER_SAMPLES 4800
 /* One TTS answer is buffered whole so the padded silence can be trimmed
  * and the level lifted to a fixed peak before it reaches the amp. */
 #define TTS_MAX_SAMPLES (MIC_SAMPLE_RATE * 20)
@@ -233,7 +235,7 @@ static void speaker_init(void)
     /* 16 x 1024 frames = 1.024 s of slack. The old 8 x 512 (256 ms) ran dry
      * whenever a TLS record took longer than that to arrive, which is heard as
      * chopped-up speech (reported 2026-11-24 16:37). */
-    channel_config.dma_desc_num = 16;
+    channel_config.dma_desc_num = 8;
     channel_config.dma_frame_num = 1024;
     ESP_ERROR_CHECK(i2s_new_channel(&channel_config, &speaker_channel, NULL));
 
@@ -556,7 +558,9 @@ static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
     "如果没听清或问题不完整，就用一句话问回去，不要瞎猜着答。" \
     "每次回答最前面必须加一个情绪标签，从 happy/sad/angry/shy/surprise/" \
     "think/thanks/ask/neutral 里选一个，写成 <happy> 这种形式，" \
-    "标签之后立刻说正文，标签内容不会被读出来。例如：<happy>今天天气不错呀。"
+    "标签之后立刻说正文，标签内容不会被读出来。例如：<happy>今天天气不错呀。" \
+    "再强调一次：被问天气、新闻、比分、股价这类实时信息时，只说“我连不上网，" \
+    "看不到这个”，不要猜、不要编、不要说“让我查一下”。"
 
 static char cloud_response[4096];
 
@@ -843,7 +847,7 @@ static void tts_scale(int16_t *samples, size_t n, uint32_t gain_q8)
     }
 }
 
-static bool cloud_tts(const char *text)
+static bool cloud_tts(const char *text, bool last_sentence)
 {
     static char url[192];
     snprintf(url, sizeof(url), "%s/audio/speech", cloud_voice_base());
@@ -904,7 +908,7 @@ static bool cloud_tts(const char *text)
 
     /* Streaming playback. Xiaozhi plays 60 ms Opus frames as they arrive; we
      * used to download the whole clip before the first sample, which is where
-     * the extra second of silence came from. Buffer only the first 375 ms so
+     * the extra second of silence came from. Buffer only the first 300 ms so
      * the loudness can still be normalised, then play as it arrives. */
     static int16_t *stage = NULL;
     if (stage == NULL) {
@@ -993,16 +997,24 @@ static bool cloud_tts(const char *text)
         return false;
     }
 
-    speaker_write_mono(tail, sizeof(tail) / sizeof(tail[0]));
-    speaking = false;
+    if (last_sentence) {
+        speaker_write_mono(tail, sizeof(tail) / sizeof(tail[0]));
+        /* i2s_channel_write() returns once the samples are queued, not once
+         * they are played: with 512 ms of DMA the speaker keeps talking after
+         * this call. Sleep that out so the cooldown starts from real silence. */
+        vTaskDelay(pdMS_TO_TICKS(SPK_DRAIN_MS));
+        speaking = false;
+    }
 
     ESP_LOGI(TAG, "Cloud TTS streamed: %u samples, prebuffer %u, peak %u -> gain x%.2f",
              (unsigned)played, (unsigned)staged, (unsigned)peak,
              (double)gain_q8 / 256.0);
 
-    last_playback_end_us = esp_timer_get_time();
-    ui_state("在听");
-    face_express("开心");
+    if (last_sentence) {
+        last_playback_end_us = esp_timer_get_time();
+        ui_state("在听");
+        face_express("开心");
+    }
     ESP_LOGI(TAG, "Cloud TTS played: %u samples (%.2f s)",
              (unsigned)played,
              (double)played / (double)MIC_SAMPLE_RATE);
@@ -1063,6 +1075,7 @@ static size_t stream_sentence_end(const char *buffer, size_t length)
  * already being synthesised while the model is still writing the rest. */
 static QueueHandle_t sentence_queue;
 static volatile int sentences_pending;
+static volatile bool llm_stream_done;
 static int sentence_index;
 
 static void tts_worker_task(void *arg)
@@ -1077,8 +1090,10 @@ static void tts_worker_task(void *arg)
         if (speak_abort) {
             ESP_LOGI(TAG, "Dropped queued sentence: the wake word interrupted");
         } else {
+            const bool last = llm_stream_done &&
+                              uxQueueMessagesWaiting(sentence_queue) == 0;
             tts_skip_lead = sentence_index > 0;
-            cloud_tts(text);
+            cloud_tts(text, last);
             ++sentence_index;
         }
         free(text);
@@ -1288,6 +1303,7 @@ static void stream_push(const char *chunk, size_t length)
 /* Stream the LLM answer and speak it sentence by sentence. */
 static bool cloud_chat_stream(const char *text)
 {
+    llm_stream_done = false;
     static char url[192];
     snprintf(url, sizeof(url), "%s/chat/completions", cloud_llm_base());
 
@@ -1417,6 +1433,7 @@ stream_done:
         stream_speak(stream_sentence, stream_sentence_used);
         stream_sentence_used = 0;
     }
+    llm_stream_done = true;
     ESP_LOGI(TAG, "Cloud LLM stream done in %lld ms",
              (long long)((esp_timer_get_time() - started_us) / 1000));
     esp_http_client_close(client);
@@ -1620,7 +1637,7 @@ static void cloud_turn(uint32_t frames)
         ui_state("保持安静");
         if (farewell) {
             ui_line(3, MIC_FAREWELL_TEXT);
-            cloud_tts(MIC_FAREWELL_TEXT);
+            cloud_tts(MIC_FAREWELL_TEXT, true);
             mark_turn_end();
             ui_state("保持安静");
         }
@@ -1635,7 +1652,7 @@ static void cloud_turn(uint32_t frames)
         ESP_LOGI(TAG, "Sleep requested; only the wake name is answered now");
         ui_state("休眠");
         ui_line(3, rest_reply);
-        cloud_tts(rest_reply);
+        cloud_tts(rest_reply, true);
         mark_turn_end();
         ui_state("休眠");
         return;
@@ -1681,7 +1698,7 @@ static void cloud_turn(uint32_t frames)
     }
     ESP_LOGI(TAG, "Cloud says: %s", reply);
     ui_line(3, reply);
-    cloud_tts(reply);
+    cloud_tts(reply, true);
     mark_turn_end();
 }
 #endif /* CONFIG_COMPANION_PIPELINE_CLOUD */
@@ -2521,7 +2538,7 @@ static void run_session(void)
     } else {
         ESP_LOGI(TAG, "Session closed after the idle timeout; saying good-bye and parking");
         ui_state("保持安静");
-        cloud_tts(MIC_FAREWELL_TEXT);
+        cloud_tts(MIC_FAREWELL_TEXT, true);
         quiet_mode = true;
         mark_turn_end();
     }

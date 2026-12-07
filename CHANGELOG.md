@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- LLM 换成 `Qwen/Qwen2.5-7B-Instruct`，首 token 1.1–2.4 s → 0.79–0.93 s。
+- 提示词加反编造约束：被问天气/新闻/比分时只说“我连不上网”，实测不再编造。
+- 自听修复：播放 DMA 1.02 s → 512 ms，最后一句播完再等 560 ms 排空。
+
+
 ### Added
 
 - `tools/voice_probe.py`: probe which SiliconFlow TTS voice names are valid and measure each one (F0 mean/std, loudness, voiced ratio) against the reference clip.

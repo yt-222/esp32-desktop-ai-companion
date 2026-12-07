@@ -86,7 +86,7 @@ menu "Companion robot"
 
     config COMPANION_LLM_MODEL
         string "LLM model"
-        default "deepseek-ai/DeepSeek-V4-Flash"
+        default "Qwen/Qwen2.5-7B-Instruct"
 
     config COMPANION_ALWAYS_LISTEN
         bool "Always listen (no wake word needed)"
