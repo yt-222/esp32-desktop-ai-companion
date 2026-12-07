@@ -18,6 +18,10 @@
 
 ## 2026-11-30
 
+### Changed
+- TTS playback is streamed: 375 ms prebuffer for loudness normalisation, then play while downloading
+  (previously the whole clip had to arrive before the first sample).
+
 ### Added
 - Session-scoped conversation: after one wake word the whole session is accepted without repeating the name;
   only quiet / sleep modes require it.

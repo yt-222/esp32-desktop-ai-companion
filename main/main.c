@@ -775,6 +775,51 @@ static bool cloud_chat(const char *text, char *reply, size_t reply_size)
 }
 
 /* Stream 16 kHz PCM straight from the TTS endpoint into the speaker. */
+
+/* Pull up to `cap` samples out of the HTTP response, keeping the odd byte that
+ * straddles a TLS record. Returns samples written, 0 at end of stream, -1 on
+ * error. */
+static int tts_read_samples(esp_http_client_handle_t client, uint8_t *raw,
+                            size_t *pending_bytes, int16_t *dst, size_t cap)
+{
+    while (*pending_bytes < sizeof(int16_t)) {
+        const int read = esp_http_client_read(client, (char *)raw + *pending_bytes,
+                                              (int)(1024 - *pending_bytes));
+        if (read < 0) {
+            return -1;
+        }
+        if (read == 0) {
+            if (esp_http_client_is_complete_data_received(client)) {
+                return 0;
+            }
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        *pending_bytes += (size_t)read;
+    }
+    size_t n = *pending_bytes / sizeof(int16_t);
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(dst, raw, n * sizeof(int16_t));
+    memmove(raw, raw + n * sizeof(int16_t), *pending_bytes - n * sizeof(int16_t));
+    *pending_bytes -= n * sizeof(int16_t);
+    return (int)n;
+}
+
+static void tts_scale(int16_t *samples, size_t n, uint32_t gain_q8)
+{
+    for (size_t i = 0; i < n; ++i) {
+        int32_t v = ((int32_t)samples[i] * (int32_t)gain_q8) >> 8;
+        if (v > 32767) {
+            v = 32767;
+        } else if (v < -32768) {
+            v = -32768;
+        }
+        samples[i] = (int16_t)v;
+    }
+}
+
 static bool cloud_tts(const char *text)
 {
     static char url[192];
@@ -828,13 +873,17 @@ static bool cloud_tts(const char *text)
         return false;
     }
 
-    static int16_t *clip;
-    if (clip == NULL) {
-        clip = heap_caps_malloc(TTS_MAX_SAMPLES * sizeof(int16_t),
-                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* Streaming playback. Xiaozhi plays 60 ms Opus frames as they arrive; we
+     * used to download the whole clip before the first sample, which is where
+     * the extra second of silence came from. Buffer only the first 375 ms so
+     * the loudness can still be normalised, then play as it arrives. */
+    static int16_t *stage = NULL;
+    if (stage == NULL) {
+        stage = heap_caps_malloc((TTS_PREBUFFER_SAMPLES + 512) * sizeof(int16_t),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
-    if (clip == NULL) {
-        ESP_LOGW(TAG, "Cloud TTS: no PSRAM for the clip buffer");
+    if (stage == NULL) {
+        ESP_LOGW(TAG, "Cloud TTS: no PSRAM for the staging buffer");
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
@@ -842,54 +891,35 @@ static bool cloud_tts(const char *text)
 
     static uint8_t raw[1024];
     size_t pending_bytes = 0;
-    size_t total = 0;
-    while (true) {
-        const int read = esp_http_client_read(client, (char *)raw + pending_bytes,
-                                              (int)(sizeof(raw) - pending_bytes));
-        if (read < 0) {
+    size_t staged = 0;
+    uint32_t played = 0;
+    uint32_t peak = 0;
+
+    /* Lead-in silence primes the I2S DMA, the tail keeps the amp from clicking. */
+    static int16_t lead[MIC_SAMPLE_RATE * 100 / 1000];
+    static int16_t tail[MIC_SAMPLE_RATE * 120 / 1000];
+
+    while (staged < TTS_PREBUFFER_SAMPLES) {
+        const int got = tts_read_samples(client, raw, &pending_bytes,
+                                         stage + staged, 512);
+        if (got <= 0) {
             break;
         }
-        if (read == 0) {
-            /* No payload yet: the next TLS record is still on the wire. */
-            if (esp_http_client_is_complete_data_received(client)) {
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-        pending_bytes += (size_t)read;
-        const size_t whole = pending_bytes / sizeof(int16_t);
-        if (whole > 0) {
-            size_t room = TTS_MAX_SAMPLES - total;
-            size_t take = whole < room ? whole : room;
-            memcpy(clip + total, raw, take * sizeof(int16_t));
-            total += take;
-            const size_t used = take * sizeof(int16_t);
-            memmove(raw, raw + used, pending_bytes - used);
-            pending_bytes -= used;
-        }
+        staged += (size_t)got;
     }
-
-    /* CosyVoice pads every utterance with silence; playing it back verbatim is
-     * what made the speech feel stop-and-go. */
-    size_t first = 0;
-    size_t last = total;
-    while (first < last && abs((int)clip[first]) < 200) {
-        first++;
-    }
-    while (last > first && abs((int)clip[last - 1]) < 200) {
-        last--;
-    }
-    if (last <= first) {
-        ESP_LOGW(TAG, "Cloud TTS: clip is silent");
+    if (staged == 0) {
+        ESP_LOGW(TAG, "Cloud TTS: no audio in the response");
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
     }
 
-    uint32_t peak = 0;
-    for (size_t i = first; i < last; ++i) {
-        const uint32_t v = (uint32_t)abs((int)clip[i]);
+    size_t first = 0;
+    while (first + 1 < staged && abs((int)stage[first]) < 200) {
+        first++;
+    }
+    for (size_t i = first; i < staged; ++i) {
+        const uint32_t v = (uint32_t)abs((int)stage[i]);
         if (v > peak) {
             peak = v;
         }
@@ -901,62 +931,41 @@ static bool cloud_tts(const char *text)
         gain_q8 = 2048u;
     }
 
-    const size_t count = last - first;
-    for (size_t i = 0; i < count; ++i) {
-        int32_t v = ((int32_t)clip[first + i] * (int32_t)gain_q8) >> 8;
-        if (v > 32767) {
-            v = 32767;
-        } else if (v < -32768) {
-            v = -32768;
-        }
-        clip[first + i] = (int16_t)v;
-    }
-
-    /* 10 ms fade in, 25 ms fade out: the amp clicks otherwise. */
-    const size_t fade_in = count < 160 ? count : 160;
+    const size_t head = staged - first;
+    tts_scale(stage + first, head, gain_q8);
+    const size_t fade_in = head < 160 ? head : 160;
     for (size_t i = 0; i < fade_in; ++i) {
-        clip[first + i] = (int16_t)((int32_t)clip[first + i] * (int32_t)i / (int32_t)fade_in);
+        stage[first + i] = (int16_t)((int32_t)stage[first + i] * (int32_t)i / (int32_t)fade_in);
     }
-    const size_t fade_out = count < 400 ? count : 400;
-    for (size_t i = 0; i < fade_out; ++i) {
-        const size_t k = count - fade_out + i;
-        clip[first + k] = (int16_t)((int32_t)clip[first + k] *
-                                    (int32_t)(fade_out - i) / (int32_t)fade_out);
-    }
-
-    /* 100 ms of lead-in silence: the I2S DMA gets primed before the first
-     * syllable, otherwise the first word sounds clipped / stuttered. */
-    static int16_t lead[MIC_SAMPLE_RATE * 100 / 1000];
     speaker_write_mono(lead, sizeof(lead) / sizeof(lead[0]));
+    speaker_write_mono(stage + first, head);
+    played += (uint32_t)head;
 
-    uint32_t played_samples = 0;
-    size_t pos = first;
-    while (pos < last) {
-        size_t n = last - pos;
-        if (n > TTS_PLAY_CHUNK) {
-            n = TTS_PLAY_CHUNK;
+    while (true) {
+        const int got = tts_read_samples(client, raw, &pending_bytes, stage, 512);
+        if (got <= 0) {
+            break;
         }
-        speaker_write_mono(clip + pos, n);
-        played_samples += (uint32_t)n;
-        pos += n;
+        tts_scale(stage, (size_t)got, gain_q8);
+        speaker_write_mono(stage, (size_t)got);
+        played += (uint32_t)got;
     }
 
-    /* 180 ms of silence: without it the answer stops as if the line dropped. */
-    static int16_t tail[MIC_SAMPLE_RATE * 120 / 1000];
     speaker_write_mono(tail, sizeof(tail) / sizeof(tail[0]));
 
-    ESP_LOGI(TAG, "Cloud TTS: %u samples, trimmed %u leading / %u trailing, peak %u -> gain x%.2f",
-             (unsigned)played_samples, (unsigned)first, (unsigned)(total - last),
-             (unsigned)peak, (double)gain_q8 / 256.0);
+    ESP_LOGI(TAG, "Cloud TTS streamed: %u samples, prebuffer %u, peak %u -> gain x%.2f",
+             (unsigned)played, (unsigned)staged, (unsigned)peak,
+             (double)gain_q8 / 256.0);
+
     last_playback_end_us = esp_timer_get_time();
     ui_state("在听");
     face_express("开心");
     ESP_LOGI(TAG, "Cloud TTS played: %u samples (%.2f s)",
-             (unsigned)played_samples,
-             (double)played_samples / (double)MIC_SAMPLE_RATE);
+             (unsigned)played,
+             (double)played / (double)MIC_SAMPLE_RATE);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    return played_samples > 0;
+    return played > 0;
 }
 
 /* ---------------------------------------------------------------------------
