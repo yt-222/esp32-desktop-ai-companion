@@ -21,6 +21,7 @@ extern "C" {
 typedef struct {
     void *tls;      /* esp_tls_t *, owned */
     char host[128];
+    int64_t last_used_us;
     bool ready;     /* a handshake has completed at least once */
     int status;     /* HTTP status of the last response, set before the body */
 } ka_conn_t;
@@ -32,6 +33,7 @@ void ka_init(ka_conn_t *conn);
 void ka_close(ka_conn_t *conn);
 
 /* Parses "https://host[:port]/path" into its pieces (path includes the slash). */
+bool ka_prewarm(ka_conn_t *conn, const char *host, int port);
 bool ka_parse_url(const char *url, char *host, size_t host_size, int *port,
                   char *path, size_t path_size);
 

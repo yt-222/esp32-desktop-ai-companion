@@ -86,7 +86,7 @@ menu "Companion robot"
 
     config COMPANION_LLM_MODEL
         string "LLM model"
-        default "Qwen/Qwen2.5-7B-Instruct"
+        default "Qwen/Qwen3.5-9B"
 
     config COMPANION_ALWAYS_LISTEN
         bool "Always listen (no wake word needed)"

@@ -558,18 +558,61 @@ static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
 
 #define CLOUD_HTTP_TIMEOUT_MS 20000
 #define CLOUD_SYSTEM_PROMPT \
-    "你是桌面语音陪伴机器人“小诺”，住在用户桌上。用中文口语回答，" \
-    "一句话说重点，最多 25 个字，像朋友聊天，不要列条目、不要客套。" \
-    "你没有联网，查不到实时信息（天气、新闻、比分、股价等），" \
-    "被问到时直接说实话，比如“我连不上网，看不到今天天气”，绝对不要编造。" \
+    "你是桌面语音陪伴机器人“小诺”，住在用户桌上，是个话不多但很机灵的小伙伴。" \
+    "用中文口语回答，像朋友聊天：一两句话说清重点，一般 20-50 个字，" \
+    "对方想多聊时可以多说两句。不要列条目、不要客套、不要复述对方的话。" \
+    "你没有联网，查不到实时信息（天气、新闻、比分、股价等），被问到时直接说" \
+    "“我连不上网，看不到这个”，不要猜、不要编。" \
     "如果没听清或问题不完整，就用一句话问回去，不要瞎猜着答。" \
     "每次回答最前面必须加一个情绪标签，从 happy/sad/angry/shy/surprise/" \
-    "think/thanks/ask/neutral 里选一个，写成 <happy> 这种形式，" \
-    "标签之后立刻说正文，标签内容不会被读出来。例如：<happy>今天天气不错呀。" \
-    "再强调一次：被问天气、新闻、比分、股价这类实时信息时，只说“我连不上网，" \
-    "看不到这个”，不要猜、不要编、不要说“让我查一下”。"
+    "think/thanks/ask/neutral 里选一个，写成 <happy> 这种形式，标签不会被读出来。" \
+    "例如：<happy>那你今晚想吃点什么？"
 
 static char cloud_response[4096];
+
+/* Conversation memory: the model is stateless, so the last few exchanges ride
+ * along with every request. Without this "再讲一个" or "为什么" reached the model
+ * with no idea what had just been said, which is what made the answers read as
+ * nonsense on 2026-12-07. Three turns is enough for pronouns to resolve and
+ * still keeps the request small (~1 KB). */
+#define HISTORY_TURNS 3
+#define HISTORY_USER_BYTES 192
+#define HISTORY_BOT_BYTES 320
+static char history_user[HISTORY_TURNS][HISTORY_USER_BYTES];
+static char history_bot[HISTORY_TURNS][HISTORY_BOT_BYTES];
+static int history_count;
+static int history_head;
+/* The streamed answer, collected so it can be remembered as a whole. */
+static char reply_accum[HISTORY_BOT_BYTES * 2];
+static size_t reply_accum_used;
+
+static void history_push(const char *user, const char *bot)
+{
+    if (user == NULL || user[0] == '\0' || bot == NULL || bot[0] == '\0') {
+        return;
+    }
+    snprintf(history_user[history_head], HISTORY_USER_BYTES, "%s", user);
+    snprintf(history_bot[history_head], HISTORY_BOT_BYTES, "%s", bot);
+    history_head = (history_head + 1) % HISTORY_TURNS;
+    if (history_count < HISTORY_TURNS) {
+        history_count++;
+    }
+}
+
+static void history_append(cJSON *messages)
+{
+    for (int i = 0; i < history_count; i++) {
+        const int slot = (history_head + HISTORY_TURNS - history_count + i) % HISTORY_TURNS;
+        cJSON *past_user = cJSON_CreateObject();
+        cJSON_AddStringToObject(past_user, "role", "user");
+        cJSON_AddStringToObject(past_user, "content", history_user[slot]);
+        cJSON_AddItemToArray(messages, past_user);
+        cJSON *past_bot = cJSON_CreateObject();
+        cJSON_AddStringToObject(past_bot, "role", "assistant");
+        cJSON_AddStringToObject(past_bot, "content", history_bot[slot]);
+        cJSON_AddItemToArray(messages, past_bot);
+    }
+}
 
 static const char *cloud_voice_base(void)
 {
@@ -662,15 +705,28 @@ static bool ka_sink_cb(const uint8_t *data, size_t length, void *ctx)
     return true;
 }
 
+/* Two connections, not one: the TTS worker streams a sentence while the
+ * session task is still reading the LLM stream, and sharing a single
+ * esp_tls_t between them double-freed its buffers (tlsf assert in
+ * esp_tls_conn_destroy, 2026-12-07 17:21). ASR and the LLM share the session
+ * connection because they never overlap. */
+static ka_conn_t conn_session;
+static ka_conn_t conn_tts;
+
+static ka_conn_t *cloud_conn_tts(void)
+{
+    return &conn_tts;
+}
+
 static ka_conn_t *cloud_conn(void)
 {
-    static ka_conn_t conn;
     static bool ready;
     if (!ready) {
-        ka_init(&conn);
+        ka_init(&conn_session);
+        ka_init(&conn_tts);
         ready = true;
     }
-    return &conn;
+    return &conn_session;
 }
 
 /* Splits the configured base URL into host/port and its path prefix
@@ -703,24 +759,12 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
     static char tail[64];
     const int tail_len = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", boundary);
 
-    /* Upload at 8 kHz: a 2:1 box average halves the payload, and the
-     * 2026-12-07 probe showed 16 kHz and 8 kHz return the same transcript
-     * on both test clips. The upload is the single biggest latency item
-     * (~1 s for 68 KB over TLS). */
-    const uint32_t up_frames = frames / 2u;
-    int16_t *up = heap_caps_malloc(up_frames * sizeof(int16_t),
-                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (up == NULL) {
-        ESP_LOGE(TAG, "cloud: no PSRAM for the ASR buffer");
-        return false;
-    }
-    for (uint32_t i = 0; i < up_frames; i++) {
-        up[i] = (int16_t)(((int32_t)pcm_samples[2u * i] +
-                           (int32_t)pcm_samples[2u * i + 1u]) / 2);
-    }
+    /* Upload at the native 16 kHz. The 8 kHz half-rate upload saved ~0.4 s but
+     * cost accuracy on fricatives ("你会什么功能" came back as "你会什么工"),
+     * and a wrong transcript makes every later stage look stupid. */
     uint8_t wav_header[WAV_HEADER_SIZE];
-    make_wav_header_at(wav_header, up_frames, MIC_SAMPLE_RATE / 2u);
-    const uint32_t pcm_bytes = up_frames * sizeof(int16_t);
+    make_wav_header_at(wav_header, frames, MIC_SAMPLE_RATE);
+    const uint32_t pcm_bytes = frames * sizeof(int16_t);
     const int content_length =
         head_len + WAV_HEADER_SIZE + (int)pcm_bytes + tail_len;
 
@@ -742,7 +786,6 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
     bool ok = false;
     if (request == NULL) {
         ESP_LOGE(TAG, "cloud: no PSRAM for the ASR request");
-        heap_caps_free(up);
         return false;
     }
     if (!cloud_endpoint(host, sizeof(host), &port, prefix, sizeof(prefix))) {
@@ -755,7 +798,7 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
         cursor += head_len;
         memcpy(cursor, wav_header, WAV_HEADER_SIZE);
         cursor += WAV_HEADER_SIZE;
-        memcpy(cursor, up, pcm_bytes);
+        memcpy(cursor, pcm_samples, pcm_bytes);
         cursor += pcm_bytes;
         memcpy(cursor, tail, (size_t)tail_len);
     }
@@ -788,7 +831,6 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
 
 done:
     heap_caps_free(request);
-    heap_caps_free(up);
     return ok;
 }
 
@@ -808,11 +850,12 @@ static bool cloud_chat(const char *text, char *reply, size_t reply_size)
     cJSON_AddStringToObject(system, "role", "system");
     cJSON_AddStringToObject(system, "content", CLOUD_SYSTEM_PROMPT);
     cJSON_AddItemToArray(messages, system);
+    history_append(messages);
     cJSON *user = cJSON_CreateObject();
     cJSON_AddStringToObject(user, "role", "user");
     cJSON_AddStringToObject(user, "content", text);
     cJSON_AddItemToArray(messages, user);
-    cJSON_AddNumberToObject(root, "max_tokens", 120);
+    cJSON_AddNumberToObject(root, "max_tokens", 200);
     cJSON_AddNumberToObject(root, "temperature", 0.7);
     /* Voice needs the answer now: Qwen3-style models otherwise spend hundreds
      * of reasoning tokens first (measured 9.4 s -> 1.0 s on Qwen3-8B). */
@@ -1058,7 +1101,7 @@ static bool cloud_tts(const char *text, bool last_sentence)
     int16_t *stage_buffer = stream.stage;
     memset(&stream, 0, sizeof(stream));
     stream.stage = stage_buffer;
-    stream.conn = cloud_conn();
+    stream.conn = cloud_conn_tts();
     stream.want_lead = !tts_skip_lead;
 
     char host[128];
@@ -1288,6 +1331,12 @@ static bool emotion_gate(char c)
 
 static void stream_speak(const char *text, size_t length)
 {
+    /* Remember what was actually spoken (emotion tags never reach here). */
+    if (length > 0 && reply_accum_used + length < sizeof(reply_accum) - 1) {
+        memcpy(reply_accum + reply_accum_used, text, length);
+        reply_accum_used += length;
+        reply_accum[reply_accum_used] = '\0';
+    }
     if (length == 0 || length >= STREAM_SENTENCE_BYTES) {
         return;
     }
@@ -1412,6 +1461,68 @@ static void stream_push(const char *chunk, size_t length)
 }
 
 /* Stream the LLM answer and speak it sentence by sentence. */
+/* SSE state for the LLM stream. ka_post pushes bytes instead of letting us
+ * pull them, so the line assembly lives in a callback; it is reset per turn. */
+static char sse_line[1024];
+static size_t sse_line_used;
+static bool sse_got_token;
+static bool sse_finished;
+static int64_t sse_started_us;
+
+static bool llm_sse_cb(const uint8_t *data, size_t length, void *ctx)
+{
+    (void)ctx;
+    for (size_t i = 0; i < length; i++) {
+        const char byte = (char)data[i];
+        if (byte != '\n') {
+            if (sse_line_used + 1 < sizeof(sse_line)) {
+                sse_line[sse_line_used++] = byte;
+            }
+            continue;
+        }
+        sse_line[sse_line_used] = '\0';
+        sse_line_used = 0;
+        if (sse_finished) {
+            continue;
+        }
+        if (sse_line[0] == '\0' || sse_line[0] == '\r' || sse_line[0] == ':') {
+            continue;
+        }
+        if (strncmp(sse_line, "data:", 5) != 0) {
+            continue;
+        }
+        const char *payload = sse_line + 5;
+        while (*payload == ' ') {
+            payload++;
+        }
+        if (strncmp(payload, "[DONE]", 6) == 0) {
+            sse_finished = true;
+            continue;
+        }
+        cJSON *event = cJSON_Parse(payload);
+        if (event == NULL) {
+            continue;
+        }
+        const cJSON *choices = cJSON_GetObjectItemCaseSensitive(event, "choices");
+        const cJSON *first = cJSON_GetArrayItem(choices, 0);
+        const cJSON *delta =
+            first != NULL ? cJSON_GetObjectItemCaseSensitive(first, "delta") : NULL;
+        const cJSON *content =
+            delta != NULL ? cJSON_GetObjectItemCaseSensitive(delta, "content") : NULL;
+        if (cJSON_IsString(content) && content->valuestring != NULL &&
+            content->valuestring[0] != '\0') {
+            if (!sse_got_token) {
+                sse_got_token = true;
+                ESP_LOGI(TAG, "Cloud LLM first token in %lld ms",
+                         (long long)((esp_timer_get_time() - sse_started_us) / 1000));
+            }
+            stream_push(content->valuestring, strlen(content->valuestring));
+        }
+        cJSON_Delete(event);
+    }
+    return true;
+}
+
 static bool cloud_chat_stream(const char *text)
 {
     llm_stream_done = false;
@@ -1428,11 +1539,12 @@ static bool cloud_chat_stream(const char *text)
     cJSON_AddStringToObject(system, "role", "system");
     cJSON_AddStringToObject(system, "content", CLOUD_SYSTEM_PROMPT);
     cJSON_AddItemToArray(messages, system);
+    history_append(messages);
     cJSON *user = cJSON_CreateObject();
     cJSON_AddStringToObject(user, "role", "user");
     cJSON_AddStringToObject(user, "content", text);
     cJSON_AddItemToArray(messages, user);
-    cJSON_AddNumberToObject(root, "max_tokens", 120);
+    cJSON_AddNumberToObject(root, "max_tokens", 200);
     cJSON_AddNumberToObject(root, "temperature", 0.7);
     cJSON_AddBoolToObject(root, "enable_thinking", false);
     cJSON_AddBoolToObject(root, "stream", true);
@@ -1442,35 +1554,14 @@ static bool cloud_chat_stream(const char *text)
         return false;
     }
 
-    esp_http_client_handle_t client = NULL;
-    /* Start the clock before the connection is opened, so the logged latency
-     * covers TLS + request + generation, not just the generation part. */
-    const int64_t started_us = esp_timer_get_time();
-    if (!cloud_open(&client, url, cloud_llm_key(), "application/json",
-                    (int)strlen(body))) {
-        free(body);
-        return false;
-    }
-    if (esp_http_client_write(client, body, (int)strlen(body)) !=
-        (int)strlen(body)) {
-        free(body);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        return false;
-    }
-    free(body);
-
-    esp_http_client_fetch_headers(client);
-    const int status = esp_http_client_get_status_code(client);
-    if (status != 200) {
-        const int length =
-            cloud_read_body(client, cloud_response, sizeof(cloud_response));
-        ESP_LOGW(TAG, "Cloud LLM (stream): status=%d body=%.*s", status,
-                 length > 200 ? 200 : length, cloud_response);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        return false;
-    }
+    /* Start the clock before the request goes out, so the logged latency
+     * covers the server round trip and generation, not just generation. */
+    sse_started_us = esp_timer_get_time();
+    sse_line_used = 0;
+    reply_accum_used = 0;
+    reply_accum[0] = '\0';
+    sse_got_token = false;
+    sse_finished = false;
 
     stream_sentence_used = 0;
     stream_first_audio_ms = 0;
@@ -1478,77 +1569,35 @@ static bool cloud_chat_stream(const char *text)
     emotion_pending = true;
     emotion_capture = false;
     emotion_tag_len = 0;
-    bool got_token = false;
 
-    static char line[1024];
-    size_t line_used = 0;
-    static char chunk[512];
-
-    while (true) {
-        const int read = (int)esp_http_client_read(client, chunk,
-                                                   (int)sizeof(chunk));
-        if (read <= 0) {
-            break;
-        }
-        for (int i = 0; i < read; i++) {
-            const char byte = chunk[i];
-            if (byte != '\n') {
-                if (line_used + 1 < sizeof(line)) {
-                    line[line_used++] = byte;
-                }
-                continue;
-            }
-            line[line_used] = '\0';
-            line_used = 0;
-            if (line[0] == '\0' || line[0] == '\r' || line[0] == ':') {
-                continue;
-            }
-            if (strncmp(line, "data:", 5) != 0) {
-                continue;
-            }
-            const char *payload = line + 5;
-            while (*payload == ' ') {
-                payload++;
-            }
-            if (strncmp(payload, "[DONE]", 6) == 0) {
-                goto stream_done;
-            }
-            cJSON *event = cJSON_Parse(payload);
-            if (event == NULL) {
-                continue;
-            }
-            const cJSON *choices =
-                cJSON_GetObjectItemCaseSensitive(event, "choices");
-            const cJSON *first = cJSON_GetArrayItem(choices, 0);
-            const cJSON *delta =
-                first != NULL ? cJSON_GetObjectItemCaseSensitive(first, "delta")
-                              : NULL;
-            const cJSON *content =
-                delta != NULL ? cJSON_GetObjectItemCaseSensitive(delta, "content")
-                              : NULL;
-            if (cJSON_IsString(content) && content->valuestring != NULL &&
-                content->valuestring[0] != '\0') {
-                if (!got_token) {
-                    got_token = true;
-                    ESP_LOGI(TAG, "Cloud LLM first token in %lld ms",
-                             (long long)((esp_timer_get_time() - started_us) / 1000));
-                }
-                stream_push(content->valuestring, strlen(content->valuestring));
-            }
-            cJSON_Delete(event);
-        }
+    char host[128];
+    char prefix[96];
+    int port = 443;
+    if (!ka_parse_url(cloud_llm_base(), host, sizeof(host), &port, prefix,
+                      sizeof(prefix))) {
+        free(body);
+        return false;
     }
+    char path[160];
+    snprintf(path, sizeof(path), "%s/chat/completions", prefix);
 
-stream_done:
+    const int status = ka_post(cloud_conn(), host, port, path, "application/json",
+                               cloud_llm_key(), body, strlen(body), llm_sse_cb, NULL);
+    free(body);
+    if (status != 200) {
+        ESP_LOGW(TAG, "Cloud LLM (stream): status=%d", status);
+        return false;
+    }
+    if (!sse_finished) {
+        ESP_LOGW(TAG, "Cloud LLM stream ended without [DONE]");
+    }
     if (stream_sentence_used > 0) {
         stream_speak(stream_sentence, stream_sentence_used);
         stream_sentence_used = 0;
     }
     llm_stream_done = true;
     ESP_LOGI(TAG, "Cloud LLM stream done in %lld ms",
-             (long long)((esp_timer_get_time() - started_us) / 1000));
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+             (long long)((esp_timer_get_time() - sse_started_us) / 1000));
     return stream_first_audio_ms != 0;
 }
 
@@ -1794,9 +1843,9 @@ static void cloud_turn(uint32_t frames)
 
     stream_queue_used = 0;
     if (cloud_chat_stream(text)) {
-        /* The stream is closed now, so the queued sentences can each open
-         * their own TLS session without competing for internal RAM. */
+        /* The sentences are already playing; the queue drains below. */
         stream_flush_queue();
+        history_push(text, reply_accum);
         mark_turn_end();
         return;
     }
@@ -1810,6 +1859,7 @@ static void cloud_turn(uint32_t frames)
     ESP_LOGI(TAG, "Cloud says: %s", reply);
     ui_line(3, reply);
     cloud_tts(reply, true);
+    history_push(text, reply);
     mark_turn_end();
 }
 #endif /* CONFIG_COMPANION_PIPELINE_CLOUD */
@@ -2423,10 +2473,11 @@ static bool record_wav(void)
     }
     /* Upload only the spoken region: the recording starts ~350 ms after the
      * wake word and ends with a 600 ms silence tail, so trimming saves roughly
-     * a third of the payload (and of the TLS upload time). 50/100 ms margins
-     * keep the first and last phoneme intact. */
+     * a third of the payload (and of the TLS upload time). The leading margin
+     * is deliberately generous: with 50 ms the soft onset of "今天" fell
+     * outside the window and the ASR returned "天上班被领导骂了" (2026-12-07). */
     if (speech_started && voiced_seen && last_voiced_frame > first_voiced_frame) {
-        const uint32_t lead_margin = MIC_SAMPLE_RATE / 20;  /* 50 ms */
+        const uint32_t lead_margin = MIC_SAMPLE_RATE / 4;   /* 250 ms */
         const uint32_t tail_margin = MIC_SAMPLE_RATE / 10;  /* 100 ms */
         const uint32_t start =
             first_voiced_frame > lead_margin ? first_voiced_frame - lead_margin
@@ -2594,27 +2645,22 @@ static void cloud_prewarm(void)
     if (wifi_ip[0] == '\0') {
         return;
     }
-    char url[192];
-    snprintf(url, sizeof(url), "%s/models", cloud_voice_base());
-    esp_http_client_config_t config = {
-        .url = url,
-        .method = HTTP_METHOD_GET,
-        .timeout_ms = 6000,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .disable_auto_redirect = true,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL) {
+    /* Warm the two keep-alive connections themselves, not a throwaway socket:
+     * otherwise the first ASR and the first TTS request each pay ~400 ms for a
+     * TLS handshake inside the turn (seen in the 2026-12-07 17:24 log). */
+    char host[128];
+    char prefix[96];
+    int port = 443;
+    if (!cloud_endpoint(host, sizeof(host), &port, prefix, sizeof(prefix))) {
+        ESP_LOGE(TAG, "Cloud prewarm: cannot parse the base URL");
         return;
     }
-    esp_http_client_set_header(client, "Authorization", "Bearer warmup");
     const int64_t started = esp_timer_get_time();
-    const esp_err_t err = esp_http_client_open(client, 0);
+    const bool ok = ka_prewarm(cloud_conn(), host, port);
+    ka_prewarm(cloud_conn_tts(), host, port);
     ESP_LOGI(TAG, "Cloud prewarm: %s after %lld ms",
-             err == ESP_OK ? "connected" : "failed",
+             ok ? "connected" : "failed",
              (esp_timer_get_time() - started) / 1000);
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
 }
 
 static void prewarm_task(void *arg)
@@ -2799,7 +2845,7 @@ void app_main(void)
 #endif
     xTaskCreate(host_audio_task, "host_audio", 4096, NULL, 5, NULL);
     session_sem = xSemaphoreCreateBinary();
-    xTaskCreate(session_task, "session", 8192, NULL, 4, NULL);
+    xTaskCreate(session_task, "session", 12288, NULL, 4, NULL);
 
     if (wifi_start_sta()) {
     /* Warm DNS/TCP/TLS for the cloud API in the background. */

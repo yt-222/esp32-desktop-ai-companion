@@ -1,0 +1,5 @@
+# 小诺桌面机器人专有配置（叠加在 sdkconfig.defaults.esp32s3 之后）
+CONFIG_BOARD_TYPE_COMPANION_S3=y
+
+# 唤醒词交给外挂 ASRPRO（UART "WAKE"），不跑 WakeNet：省 RAM，也避免"你好小智"误触发。
+CONFIG_WAKE_WORD_DISABLED=y

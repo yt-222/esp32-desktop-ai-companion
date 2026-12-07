@@ -14,6 +14,10 @@ static const char *TAG = "ka";
 
 #define KA_HEADER_MAX 2048
 #define KA_IO_TIMEOUT_S 8
+/* Keep-alive connections are dropped by the server after ~60 s of silence.
+ * Reconnecting before a request is far cheaper than writing into a dead
+ * socket: that write blocks until the TCP timeout (24.5 s, 2026-12-07). */
+#define KA_IDLE_LIMIT_US (20LL * 1000LL * 1000LL)
 
 void ka_init(ka_conn_t *conn)
 {
@@ -31,7 +35,14 @@ void ka_close(ka_conn_t *conn)
 static bool ka_ensure(ka_conn_t *conn, const char *host, int port)
 {
     if (conn->tls != NULL && strcmp(conn->host, host) == 0) {
-        return true;
+        const int64_t idle_us = esp_timer_get_time() - conn->last_used_us;
+        if (conn->last_used_us != 0 && idle_us > KA_IDLE_LIMIT_US) {
+            ESP_LOGI(TAG, "connection idle for %lld ms, reconnecting",
+                     (long long)(idle_us / 1000));
+            ka_close(conn);
+        } else {
+            return true;
+        }
     }
     ka_close(conn);
     esp_tls_cfg_t cfg = {
@@ -54,6 +65,13 @@ static bool ka_ensure(ka_conn_t *conn, const char *host, int port)
     conn->ready = true;
     ESP_LOGI(TAG, "connection to %s:%d ready", host, port);
     return true;
+}
+
+/* Warms a keep-alive connection at boot so the first real request does not pay
+ * for the TLS handshake (~400 ms) on the device's latency-critical path. */
+bool ka_prewarm(ka_conn_t *conn, const char *host, int port)
+{
+    return ka_ensure(conn, host, port);
 }
 
 bool ka_parse_url(const char *url, char *host, size_t host_size, int *port,
@@ -283,6 +301,7 @@ int ka_post(ka_conn_t *conn, const char *host, int port, const char *path,
         ka_close(conn);
         return -1;
     }
+    conn->last_used_us = esp_timer_get_time();
     if (strstr(header, "Connection: close") != NULL) {
         ka_close(conn);
     }
