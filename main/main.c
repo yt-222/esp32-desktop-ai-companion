@@ -49,7 +49,7 @@
 #define MIC_VAD_FRAME_MS 20
 #define MIC_VAD_FRAME_SAMPLES (MIC_SAMPLE_RATE * MIC_VAD_FRAME_MS / 1000)
 #define MIC_VAD_START_FRAMES 3
-#define MIC_SILENCE_DURATION_MS 800
+#define MIC_SILENCE_DURATION_MS 600
 #define MIC_SILENCE_FRAME_COUNT (MIC_SILENCE_DURATION_MS / MIC_VAD_FRAME_MS)
 #define MIC_VAD_RMS_THRESHOLD 100
 /*
@@ -157,7 +157,7 @@
  * new turn. */
 #define MIC_POST_PLAY_COOLDOWN_US (1200 * 1000)
 /* Playback cushion for streamed TTS: 500 ms at 16 kHz. */
-#define TTS_PREBUFFER_SAMPLES 4800
+#define TTS_PREBUFFER_SAMPLES 2560
 /* One TTS answer is buffered whole so the padded silence can be trimmed
  * and the level lifted to a fixed peak before it reaches the amp. */
 #define TTS_MAX_SAMPLES (MIC_SAMPLE_RATE * 20)
@@ -520,10 +520,11 @@ static void write_le32(uint8_t *buffer, size_t offset, uint32_t value)
     buffer[offset + 3] = (uint8_t)(value >> 24);
 }
 
-static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
+static void make_wav_header_at(uint8_t header[WAV_HEADER_SIZE], uint32_t frames,
+                               uint32_t rate)
 {
     const uint32_t data_bytes = frames * sizeof(int16_t);
-    const uint32_t byte_rate = MIC_SAMPLE_RATE * sizeof(int16_t);
+    const uint32_t byte_rate = rate * sizeof(int16_t);
 
     header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
     write_le32(header, 4, 36 + data_bytes);
@@ -532,12 +533,17 @@ static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
     write_le32(header, 16, 16);
     write_le16(header, 20, 1);
     write_le16(header, 22, 1);
-    write_le32(header, 24, MIC_SAMPLE_RATE);
+    write_le32(header, 24, rate);
     write_le32(header, 28, byte_rate);
     write_le16(header, 32, sizeof(int16_t));
     write_le16(header, 34, 16);
     header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
     write_le32(header, 40, data_bytes);
+}
+
+static void make_wav_header(uint8_t header[WAV_HEADER_SIZE], uint32_t frames)
+{
+    make_wav_header_at(header, frames, MIC_SAMPLE_RATE);
 }
 
 /* ---------------------------------------------------------------------------
@@ -654,9 +660,24 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
     static char tail[64];
     const int tail_len = snprintf(tail, sizeof(tail), "\r\n--%s--\r\n", boundary);
 
+    /* Upload at 8 kHz: a 2:1 box average halves the payload, and the
+     * 2026-12-07 probe showed 16 kHz and 8 kHz return the same transcript
+     * on both test clips. The upload is the single biggest latency item
+     * (~1 s for 68 KB over TLS). */
+    const uint32_t up_frames = frames / 2u;
+    int16_t *up = heap_caps_malloc(up_frames * sizeof(int16_t),
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (up == NULL) {
+        ESP_LOGE(TAG, "cloud: no PSRAM for the ASR buffer");
+        return false;
+    }
+    for (uint32_t i = 0; i < up_frames; i++) {
+        up[i] = (int16_t)(((int32_t)pcm_samples[2u * i] +
+                           (int32_t)pcm_samples[2u * i + 1u]) / 2);
+    }
     uint8_t wav_header[WAV_HEADER_SIZE];
-    make_wav_header(wav_header, frames);
-    const uint32_t pcm_bytes = frames * sizeof(int16_t);
+    make_wav_header_at(wav_header, up_frames, MIC_SAMPLE_RATE / 2u);
+    const uint32_t pcm_bytes = up_frames * sizeof(int16_t);
     const int content_length =
         head_len + WAV_HEADER_SIZE + (int)pcm_bytes + tail_len;
 
@@ -665,15 +686,15 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
              "multipart/form-data; boundary=%s", boundary);
 
     esp_http_client_handle_t client = NULL;
+    bool ok = false;
     /* Timed because upload bandwidth, not the model, dominates this step:
      * 2026-11-22 a 100 KB clip took 3.9 s end to end with modem sleep on. */
     const int64_t asr_started_us = esp_timer_get_time();
     if (!cloud_open(&client, url, CONFIG_COMPANION_CLOUD_API_KEY, content_type,
                     content_length)) {
-        return false;
+        goto done;
     }
 
-    bool ok = false;
     if (esp_http_client_write(client, head, head_len) != head_len) {
         goto done;
     }
@@ -682,7 +703,7 @@ static bool cloud_asr(uint32_t frames, char *text, size_t text_size)
         goto done;
     }
     {
-        const uint8_t *cursor = (const uint8_t *)pcm_samples;
+        const uint8_t *cursor = (const uint8_t *)up;
         uint32_t remaining = pcm_bytes;
         while (remaining > 0) {
             const uint32_t chunk = remaining < 16384u ? remaining : 16384u;
@@ -725,6 +746,7 @@ done:
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
     }
+    heap_caps_free(up);
     return ok;
 }
 
