@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- `tools/voice_probe.py`: probe which SiliconFlow TTS voice names are valid and measure each one (F0 mean/std, loudness, voiced ratio) against the reference clip.
+- `tools/voice_clone.py`: wrapper for SiliconFlow zero-shot voice cloning (`POST /v1/uploads/audio/voice`, list, and synth with the cloned voice).
+
+
 - 修复追问过滤器把正常长句误判为杂音（12 字上限 → 32 字）、脸谱日志按枚举名输出。
 - 会话节奏：静音收口 900→800 ms、空闲窗口 30→180 s；空闲/「保持安静」时播报「我去休息了，有需要随时叫我哟。」，并把待机外观与「保持安静」统一。
 - 语音自然度：整段回答合并成一次 TTS（消除句间 TLS 停顿）、尾部补 120 ms 静音与淡入淡出、语速 90%→100%。
