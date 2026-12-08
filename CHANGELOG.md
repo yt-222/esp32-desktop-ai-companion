@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `port/xiaozhi-companion-s3/`: board port that runs the official xiaozhi v2.6.0 firmware on this hardware (INMP441 / MAX98357 / SH1106 / ASRPRO UART wake), verified end to end: Wi-Fi provisioning, activation-code binding, wake word -> listening -> speaking.
+
+### Fixed
+
+- `PROJECT_MEMORY.md` had been truncated to 3 lines by a PowerShell `Set-Content` round-trip; restored from `9465f02` and rewritten for the two-firmware state.
+
 ### Changed
 
 - ASR 上传改为 8 kHz（2:1 盒式平均），同句转写不变、载荷减半。

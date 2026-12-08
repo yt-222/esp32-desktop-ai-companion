@@ -2001,3 +2001,48 @@ DeepSeek-V4-Flash 首 token 1.1–2.4 s、冷连接时 5.3/7.9 s；Qwen2.5-7B-In
 1. 打开 `CONFIG_MBEDTLS_SSL_PROTO_TLS1_3`（1-RTT 握手，省约 100–150 ms/次）；
 2. ASR/TTS 用 keep-alive 复用连接（esp_http_client 需改成常驻句柄，改动大）；
 3. 接受现状，转去做 AEC / 唤醒词本地化。
+
+## 53. 小智 v2.6.0 移植并接到官方云（2026-12-08，已验证）
+
+### 53.1 为什么切过去
+
+用户（m06803）："直接用全部模仿小智的做法，全部模仿它，我受不了了，你直接把它复刻"。自研链路当时首响 2.04 s、回答仍偏"蠢"（每轮无记忆、模型偏小），而小智是成熟产品形态（Opus 流式 + AEC + VADNet + 服务端记忆 + 情绪协议）。
+
+### 53.2 移植内容
+
+- **IDF 6.0.1**：`F:\espidf\esp-idf-v6.0.1`（乐鑫国内镜像 `dl.espressif.cn` 20.9 MB/s；GitHub release 只有 18 KB/s）。
+- **工具链**：`IDF_TOOLS_PATH=F:\espidf\espressif`，python 3.11.2（系统 3.9 会被 export.ps1 拒绝）。
+- **板级** `main/boards/companion-s3/`：`config.h`（引脚与自制载板一致、`DISPLAY_MIRROR_X/Y=false`、`AUDIO_OUTPUT 24000`）+ `companion_s3.cc`（`CompanionS3Board : WifiBoard`，SH1106、`NoAudioCodecSimplex`、BOOT 键、ASRPRO UART 唤醒任务）。
+- **注册**：`Kconfig.projbuild` 的 `BOARD_TYPE_COMPANION_S3`、`CMakeLists.txt` 的板级分支、`sdkconfig.defaults.companion`（关 WakeNet）。
+- 产物 `xiaozhi.bin` = `0x25E8E0`（2,484,448 B），app 余 40%。
+
+### 53.3 验证（串口证据）
+
+```
+Ota: Current version: 2.6.0 → Current is the latest version
+Application: Alert [link] Activation: xiaozhi.me
+527295                                  ← 激活码（屏幕当时 180° 反装，导致第一次输错）
+Application: Activation done
+State: activating -> idle
+CompanionS3: ASR UART rx 1 byte(s) in the last second, last 0x57 ('W')
+CompanionS3: ASR wake word detected, starting a turn
+State: idle -> connecting -> listening
+State: listening -> speaking            ← 服务端识别并在回答
+State: speaking -> listening            ← 多轮往返
+```
+
+- 绑定后控制台显示「未命名智能体 在线 / 角色 zh_female_wan... / 模型 小智 Lite / 设备(1)」。
+- 屏幕 180° 反装已修（`DISPLAY_MIRROR_X/Y=false`），重烧后方向正确。
+- 唤醒词**不走 WakeNet**：`CONFIG_WAKE_WORD_DISABLED=y`，ASRPRO 命中后发 `WAKE`，固件匹配四字节后 `ToggleChatState()`；加了字节级看门狗（`ASR UART rx N byte(s)`）。
+
+### 53.4 已知缺口
+
+1. 没有语音关闭词（只能 BOOT 或静默超时）。
+2. 我们的 16 态表情/灯带/舵机没接进小智固件（它有自己的表情协议）。
+3. 控制台角色/模型仍是默认值，需在网页里改。
+4. 自研固件 12-07 之后的改动尚未提交（HEAD 停在 `3198ffe`）。
+
+### 53.5 结论
+
+两条路线都已"能对话"：自研版首响 2.04 s、可完全掌控表情与灯效；小智版成熟稳定、但外观层要重新接。下一步按用户选择在两者之间收敛。
+

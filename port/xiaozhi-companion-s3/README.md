@@ -3,7 +3,7 @@
 这份目录是**另一条路线**的产物：直接用 [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) v2.6.0 固件接小智官方云（xiaozhi.me），
 替换掉我们自研的 `main/` 固件。两条路线互不影响：本仓库的 `main/` 仍是我们自己的固件。
 
-## 状态（2026-12-07）
+## 状态（2026-12-08 更新：已绑定、已能对话）
 
 | 项 | 状态 |
 |---|---|
@@ -13,7 +13,21 @@
 | 注册 | `main/Kconfig.projbuild` 加 `BOARD_TYPE_COMPANION_S3`、`main/CMakeLists.txt` 加分支、`sdkconfig.defaults.companion` |
 | 编译 | ✅ `xiaozhi.bin` = 0x25e700（2,483,968 B），app 分区余 40% |
 | 烧录 | ✅ COM25，全部 `Hash of data verified`；启动 `SKU=companion-s3`、SH1106 驱动、Simplex 音频均正常 |
-| 待办 | 手机连 `Xiaozhi-4FD9` → `http://192.168.4.1` 填 Wi-Fi → 拿 6 位激活码 → xiaozhi.me 绑定 → 验证通话/表情 |
+| 配网 | ✅ PC 连 `Xiaozhi-4FD9` 后 POST `http://192.168.4.1/submit`；设备拿 IP `192.168.1.111` |
+| 绑定 | ✅ 激活码绑定成功，控制台显示「未命名智能体 在线 / 设备(1)」 |
+| 唤醒 | ✅ `ASR UART rx … 'W'` → `ASR wake word detected` → `listening`（GPIO44，115200 8N1） |
+| 对话 | ✅ `listening -> speaking -> listening` 多轮往返，喇叭有声音 |
+| 待办 | 表情/灯带/舵机尚未接入；无语音关闭词；控制台角色仍是默认声线 |
+
+## 怎么结束一轮对话
+
+- **按 BOOT**（对话中）：`ToggleChatState()` 立刻停麦回 idle；
+- **不说话**：约 10–12 秒后服务端判定无语音，`listening -> idle`；
+- 原生**没有**语音关闭词。要"说一句就关"，需在 ASRPRO 里加一条命令词发 `STOP`，固件侧收到后调 `SetListeningMode(kIdle)`（未实现）。
+
+## 改成自己的声音/模型
+
+在 xiaozhi.me → 未命名智能体 → **配置** 里换角色、音色、语言模型；设备侧不用重烧。离线唤醒词不受影响（本板由 ASRPRO 负责）。
 
 ## 引脚（与自制载板一致，未改线）
 
