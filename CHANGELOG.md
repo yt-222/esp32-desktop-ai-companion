@@ -1,6 +1,6 @@
 # Changelog
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；本项目按里程碑而非语义化版本推进。
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，本项目按里程碑而非语义化版本推进。
 
 ## [Unreleased]
 
@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `port/xiaozhi-companion-s3/companion_s3.cc`: the SH1106 panel stays on its uninitialised RAM (full-screen noise) on a cold power cycle because the init sequence is sent before the panel's own power-on reset finishes. Wait 350 ms, retry init, send it twice and clear the frame.
 - `PROJECT_MEMORY.md` had been truncated to 3 lines by a PowerShell `Set-Content` round-trip; restored from `9465f02` and rewritten for the two-firmware state.
 
 ### Changed

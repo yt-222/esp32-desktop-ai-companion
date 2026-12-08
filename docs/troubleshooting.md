@@ -50,6 +50,10 @@ VAD 自适应阈值没跟上。检查日志里 `noise=` 与 `start_rms=`：起�
 **OLED 全黑，但日志有 `SH1106 128x64 ready`**
 I2C 通了但升压没开。固件已同时发 `0xAD,0x8B`（SH1106/CH1116 的 DC-DC）与 `0x8D,0x14`（SSD1306），若仍黑：确认 VCC 是 3V3、SDA/SCL 没接反、模块是不是 4 针 I2C 版本。
 
+**一通电满屏雪花，按一下 RST 就正常**
+面板自己的上电复位还没做完，板级构造函数就把初始化序列发过去了，命令被丢弃，屏停在未初始化的 GDDRAM（雪花）。RST 等于第二次启动，那时面板早已稳定，所以看起来"按一下就修好"。
+`port/xiaozhi-companion-s3/companion_s3.cc` 的 `InitializeSh1106Display()` 已内置兜底：进函数先等 350 ms、失败重试 3 次、成功后补发一遍初始化并整屏清黑。若换了更慢的电源仍偶发，把 350 ms 加到 800 ms。
+
 **中文显示成方块**
 字库里没有该字（只收了 GB2312），或渲染时字号溢出。用 `python tools/preview_font.py out.png` 生成预览图核对。
 
