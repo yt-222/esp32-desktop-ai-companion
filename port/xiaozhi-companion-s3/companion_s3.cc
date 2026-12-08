@@ -12,6 +12,7 @@
 #include <driver/i2c_master.h>
 #include <driver/uart.h>
 #include <esp_lcd_panel_ops.h>
+#include "esp_lcd_panel_interface.h"
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_sh1106.h>
 #include <freertos/FreeRTOS.h>
@@ -23,6 +24,88 @@
 
 // 唤醒词由外挂的 ASRPRO 负责（"小诺同学"），固件这边不需要 WakeNet。
 // ASRPRO 命中后从 UART 发一帧 "WAKE"，我们收到就等价于按一下 BOOT 键。
+
+// ---------------------------------------------------------------- diff panel
+// SH1106 没有硬件双缓冲：LVGL 每秒十几次整屏刷新，100 kHz I2C 下一次整屏要 ~110 ms，
+// 于是屏幕上能看见一道一道地"刷"。这里在 panel 外面套一层：只有内容真的变了才写那一页，
+// 画面静止时 I2C 上完全不发数据，屏幕自然稳定。
+namespace {
+
+constexpr int kPageBytes = DISPLAY_WIDTH;  // 128 bytes per page
+
+struct DiffPanel {
+    esp_lcd_panel_t base;
+    esp_lcd_panel_handle_t real;
+    esp_lcd_panel_io_handle_t io;
+    uint8_t shadow[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
+    bool valid;
+};
+
+DiffPanel g_diff_panel;
+
+esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int x_end, int y_end,
+                           const void *color_data)
+{
+    auto *self = reinterpret_cast<DiffPanel *>(panel);
+    if (x_start < 0 || x_end > DISPLAY_WIDTH || y_start < 0 || y_end > DISPLAY_HEIGHT ||
+        x_start >= x_end || y_start >= y_end || (y_start % 8) != 0 || (y_end % 8) != 0) {
+        return esp_lcd_panel_draw_bitmap(self->real, x_start, y_start, x_end, y_end, color_data);
+    }
+
+    const int width = x_end - x_start;
+    const auto *src = static_cast<const uint8_t *>(color_data);
+
+    for (int page = y_start / 8; page < y_end / 8; ++page) {
+        const uint8_t *row = src + (page - y_start / 8) * width;
+        uint8_t *dst = self->shadow + page * kPageBytes + x_start;
+        if (self->valid && memcmp(dst, row, width) == 0) {
+            continue;  // 这一页没变，不写
+        }
+        int col = x_start + 2;  // SH1106 的 132 列 RAM，列偏移 2
+        esp_lcd_panel_io_tx_param(self->io, 0xB0 | page, nullptr, 0);
+        esp_lcd_panel_io_tx_param(self->io, 0x00 | (col & 0x0F), nullptr, 0);
+        esp_lcd_panel_io_tx_param(self->io, 0x10 | ((col >> 4) & 0x0F), nullptr, 0);
+        esp_err_t err = esp_lcd_panel_io_tx_color(self->io, -1, row, width);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "page %d write failed: %s", page, esp_err_to_name(err));
+            self->valid = false;  // 下一次强制全写
+            return err;
+        }
+        memcpy(dst, row, width);
+    }
+    self->valid = true;
+    return ESP_OK;
+}
+
+esp_err_t diff_forward_init(esp_lcd_panel_t *panel) { return esp_lcd_panel_init(reinterpret_cast<DiffPanel *>(panel)->real); }
+esp_err_t diff_forward_reset(esp_lcd_panel_t *panel) { return esp_lcd_panel_reset(reinterpret_cast<DiffPanel *>(panel)->real); }
+esp_err_t diff_forward_del(esp_lcd_panel_t *panel) { return ESP_OK; }
+esp_err_t diff_forward_invert(esp_lcd_panel_t *panel, bool v) { return esp_lcd_panel_invert_color(reinterpret_cast<DiffPanel *>(panel)->real, v); }
+esp_err_t diff_forward_mirror(esp_lcd_panel_t *panel, bool mx, bool my) { return esp_lcd_panel_mirror(reinterpret_cast<DiffPanel *>(panel)->real, mx, my); }
+esp_err_t diff_forward_swap(esp_lcd_panel_t *panel, bool on) { return esp_lcd_panel_swap_xy(reinterpret_cast<DiffPanel *>(panel)->real, on); }
+esp_err_t diff_forward_gap(esp_lcd_panel_t *panel, int x, int y) { return esp_lcd_panel_set_gap(reinterpret_cast<DiffPanel *>(panel)->real, x, y); }
+esp_err_t diff_forward_power(esp_lcd_panel_t *panel, bool off) { return esp_lcd_panel_disp_on_off(reinterpret_cast<DiffPanel *>(panel)->real, off); }
+
+esp_lcd_panel_handle_t make_diff_panel(esp_lcd_panel_handle_t real, esp_lcd_panel_io_handle_t io)
+{
+    memset(&g_diff_panel, 0, sizeof(g_diff_panel));
+    g_diff_panel.base.del = diff_forward_del;
+    g_diff_panel.base.reset = diff_forward_reset;
+    g_diff_panel.base.init = diff_forward_init;
+    g_diff_panel.base.draw_bitmap = diff_draw_bitmap;
+    g_diff_panel.base.invert_color = diff_forward_invert;
+    g_diff_panel.base.mirror = diff_forward_mirror;
+    g_diff_panel.base.swap_xy = diff_forward_swap;
+    g_diff_panel.base.set_gap = diff_forward_gap;
+    g_diff_panel.base.disp_on_off = diff_forward_power;
+    g_diff_panel.real = real;
+    g_diff_panel.io = io;
+    g_diff_panel.valid = false;
+    return &g_diff_panel.base;
+}
+
+}  // namespace
+
 class CompanionS3Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_ = nullptr;
@@ -55,7 +138,7 @@ private:
 
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
-            .scl_speed_hz = 400 * 1000,
+            .scl_speed_hz = 100 * 1000,
             .control_phase_bytes = 1,
             .dc_bit_offset = 6,
             .lcd_cmd_bits = 8,
@@ -102,10 +185,21 @@ private:
         vTaskDelay(pdMS_TO_TICKS(80));
         esp_lcd_panel_init(panel_);
         static uint8_t blank_frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
-        esp_lcd_panel_draw_bitmap(panel_, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, blank_frame);
+        for (int page = 0; page < DISPLAY_HEIGHT / 8; ++page) {
+            esp_lcd_panel_io_tx_param(panel_io_, 0xB0 | page, nullptr, 0);
+            esp_lcd_panel_io_tx_param(panel_io_, 0x02, nullptr, 0);  // column offset of the 132-column RAM
+            esp_lcd_panel_io_tx_param(panel_io_, 0x10, nullptr, 0);
+            esp_err_t err = esp_lcd_panel_io_tx_color(panel_io_, -1, blank_frame, DISPLAY_WIDTH);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "blank page %d failed: %s", page, esp_err_to_name(err));
+            }
+        }
 
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
+
+        // 套上差异刷新层：画面没变就不发 I2C，避免持续整屏刷新造成的闪烁
+        panel_ = make_diff_panel(panel_, panel_io_);
 
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
