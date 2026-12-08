@@ -17,7 +17,24 @@
 | 绑定 | ✅ 激活码绑定成功，控制台显示「未命名智能体 在线 / 设备(1)」 |
 | 唤醒 | ✅ `ASR UART rx … 'W'` → `ASR wake word detected` → `listening`（GPIO44，115200 8N1） |
 | 对话 | ✅ `listening -> speaking -> listening` 多轮往返，喇叭有声音 |
-| 待办 | 表情/灯带/舵机尚未接入；无语音关闭词；控制台角色仍是默认声线 |
+| 灯带 | ✅ `led/companion_strip.cc`：WS2812B 7 颗 / GPIO18，随设备状态呼吸或闪烁 |
+| 舵机 | ✅ `motion/companion_motion.cc`：双 SG90 / GPIO10+11，40 Hz 渲染，3°/tick 限速 |
+| 待办 | 屏幕表情仍是 xiaozhi 自带表情；无语音关闭词；控制台角色仍是默认声线 |
+
+## 状态 → 灯带 / 舵机
+
+| 设备状态 | 灯带 | 舵机 |
+|---|---|---|
+| idle 待机 | 暖橙呼吸 2→120 / 6 s | 缓慢左右摆 pan 90±8°，点头 74±3° |
+| connecting | 深蓝 400 ms 闪 | 回中，抬头 70° |
+| listening 在听 | 绿呼吸 40→190 / 3 s | 微摆 pan 90±5°，抬头 66° |
+| speaking 说话 | 暖白呼吸 110→210 / 1.5 s | 左右微摆 + 点头 74±7°，约 1.3 Hz |
+| activating / starting | 青呼吸 20→120 / 2.5 s | 左右扫 90±12° |
+| wifi 配网 | 蓝 500 ms 闪 | pan 80°，低头 82° |
+| upgrading | 绿 120 ms 快闪 | 低头 62° |
+
+颜色与节奏抄自自研固件（`main/motion.c`），两条路线观感一致。改色改 `main/led/companion_strip.cc` 里
+`kWarmR/G/B`、`kGreenR/G/B`、`kWhiteR/G/B`；改幅度改 `main/motion/companion_motion.cc` 的 `switch` 分支。
 
 ## 怎么结束一轮对话
 

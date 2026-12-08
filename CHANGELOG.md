@@ -6,6 +6,8 @@
 
 ### Added
 
+- `port/xiaozhi-companion-s3/companion_strip.*`: WS2812B (7 LEDs, GPIO18) reacting to the xiaozhi device state, with the same palette as the self-developed firmware.
+- `port/xiaozhi-companion-s3/companion_motion.*`: two SG90 servos (GPIO10/GPIO11) on a 40 Hz LEDC task, slewing at 3 deg/tick, driven by the same state source as the strip.
 - `port/xiaozhi-companion-s3/`: board port that runs the official xiaozhi v2.6.0 firmware on this hardware (INMP441 / MAX98357 / SH1106 / ASRPRO UART wake), verified end to end: Wi-Fi provisioning, activation-code binding, wake word -> listening -> speaking.
 
 ### Fixed

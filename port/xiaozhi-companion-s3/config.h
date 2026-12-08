@@ -29,8 +29,9 @@
 #define DISPLAY_WIDTH   128
 #define DISPLAY_HEIGHT  64
 #define SH1106
-#define DISPLAY_MIRROR_X true
-#define DISPLAY_MIRROR_Y true
+// 我们的屏装上去是正的，官方 bread 板的 true/true 会转成 180°，这里两个都关掉。
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y false
 
 // ASRPRO 5.04M 离线语音模块：它命中"小诺同学"后从 PA2/TX 发 "WAKE"，
 // 经电平转换进 GPIO44；GPIO43 备用（回 ACK 时才会用到）。

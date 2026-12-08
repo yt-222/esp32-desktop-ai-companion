@@ -2046,3 +2046,29 @@ State: speaking -> listening            ← 多轮往返
 
 两条路线都已"能对话"：自研版首响 2.04 s、可完全掌控表情与灯效；小智版成熟稳定、但外观层要重新接。下一步按用户选择在两者之间收敛。
 
+## 54. 小智固件接回灯带与舵机（2026-12-08，已验证初始化）
+
+### 54.1 思路
+
+小智只给 `Led` 一个 `OnStateChanged()` 钩子，没有"每帧"回调。做法是自己维护动画：
+
+- `main/led/companion_strip.cc`：`CompanionStrip : Led`，RMT(`led_strip` 组件) 驱动 GPIO18 上的 7 颗 WS2812B，40 ms 周期 esp_timer，三角波做呼吸、半周期翻转做闪烁。
+- `main/motion/companion_motion.cc`：`CompanionMotion` 单例，LEDC 50 Hz / 14 bit 驱动 GPIO10(pan)、GPIO11(nod)，40 Hz 任务按当前状态算目标角，3°/tick 限速逼近。
+- 两者共用同一个状态源：`CompanionStrip::OnStateChanged()` 里先 `CompanionMotion::GetInstance().OnStateChanged(state)`，再切颜色——保证灯和舵机永远同步。
+- 板级构造函数里 `CompanionMotion::GetInstance().Init(GPIO_NUM_10, GPIO_NUM_11)`；`GetLed()` 返回静态 `CompanionStrip(GPIO_NUM_18, 7)`。
+- `main/CMakeLists.txt` 的 SRCS 增加 `led/companion_strip.cc`、`motion/companion_motion.cc`。
+
+### 54.2 构建与启动证据
+
+- `xiaozhi.bin` = `0x265290`（2,504,320 B），app 分区余 39%，`Hash of data verified`。
+- 启动日志：
+  ```
+  I (338) CompanionMotion: servos ready: pan=GPIO10 nod=GPIO11 (50 Hz, 14 bit)
+  I (2018) CompanionStrip: WS2812B ready: 7 LED(s) on GPIO18
+  ```
+
+### 54.3 未验证
+
+- 舵机的**实际观感**（摆动幅度、是否会抖、供电是否够）：需要目视。
+- 说话时的点头与语音是否同步：目前是按状态定时，不跟随音量包络。
+

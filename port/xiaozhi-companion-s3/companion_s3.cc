@@ -4,6 +4,8 @@
 #include "application.h"
 #include "button.h"
 #include "config.h"
+#include "led/companion_strip.h"
+#include "motion/companion_motion.h"
 #include "assets/lang_config.h"
 
 #include <esp_log.h>
@@ -120,10 +122,33 @@ private:
             int64_t last_trigger_us = 0;
             size_t matched = 0;
             uint8_t byte = 0;
+            uint32_t rx_total = 0;
+            uint32_t rx_reported = 0;
+            int64_t last_report_us = esp_timer_get_time();
+
+            ESP_LOGI(TAG, "ASR UART watchdog on GPIO%d, waiting for WAKE (115200 8N1)",
+                     static_cast<int>(ASR_WAKE_UART_RX));
 
             while (true) {
                 if (uart_read_bytes(ASR_WAKE_UART_PORT, &byte, 1, pdMS_TO_TICKS(100)) != 1) {
+                    int64_t now_us = esp_timer_get_time();
+                    if (rx_total != 0 && now_us - last_report_us > 2000000) {
+                        ESP_LOGW(TAG, "ASR UART silent after %u byte(s); check ASRPRO TX -> GPIO%d",
+                                 static_cast<unsigned>(rx_total), static_cast<int>(ASR_WAKE_UART_RX));
+                        rx_total = 0;
+                        rx_reported = 0;
+                        last_report_us = now_us;
+                    }
                     continue;
+                }
+                rx_total++;
+                int64_t now_us = esp_timer_get_time();
+                if (now_us - last_report_us > 1000000) {
+                    ESP_LOGI(TAG, "ASR UART rx %u byte(s) in the last second, last 0x%02x ('%c')",
+                             static_cast<unsigned>(rx_total - rx_reported), byte,
+                             (byte >= 0x20 && byte < 0x7f) ? static_cast<char>(byte) : '.');
+                    rx_reported = rx_total;
+                    last_report_us = now_us;
                 }
                 char c = static_cast<char>(byte);
                 if (c == kPattern[matched]) {
@@ -151,6 +176,7 @@ public:
         InitializeSh1106Display();
         InitializeButtons();
         InitializeAsrWake();
+        CompanionMotion::GetInstance().Init(GPIO_NUM_10, GPIO_NUM_11);
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -159,6 +185,12 @@ public:
             AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
             AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
         return &audio_codec;
+    }
+
+    virtual Led* GetLed() override {
+        // 7 颗 WS2812B 接在 GPIO18，效果与自研固件一致（待机暖橙呼吸 / 在听绿 / 说话暖白）
+        static CompanionStrip strip(GPIO_NUM_18, 7);
+        return &strip;
     }
 
     virtual Display* GetDisplay() override {
