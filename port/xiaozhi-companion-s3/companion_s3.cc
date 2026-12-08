@@ -48,6 +48,11 @@ private:
     }
 
     void InitializeSh1106Display() {
+        // 冷上电（拔电再插）时面板内部 POR / 电荷泵还没就绪，太早发初始化命令会被丢弃，
+        // 表现为「一通电满屏雪花，按一下 RST 就正常」——因为第二次启动时面板早已上电稳定。
+        // 这里先等电源稳定，再初始化两遍并清屏，兼容慢上电的面板。
+        vTaskDelay(pdMS_TO_TICKS(350));
+
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
             .scl_speed_hz = 400 * 1000,
@@ -77,11 +82,28 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_sh1106(panel_io_, &panel_config, &panel_));
 
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
-        if (esp_lcd_panel_init(panel_) != ESP_OK) {
+
+        bool inited = false;
+        for (int attempt = 0; attempt < 3 && !inited; ++attempt) {
+            if (esp_lcd_panel_init(panel_) == ESP_OK) {
+                inited = true;
+            } else {
+                ESP_LOGW(TAG, "display init attempt %d failed, retrying", attempt + 1);
+                vTaskDelay(pdMS_TO_TICKS(120));
+            }
+        }
+        if (!inited) {
             ESP_LOGE(TAG, "Failed to initialize display");
             display_ = new NoDisplay();
             return;
         }
+
+        // 慢上电的面板第一遍常常只认一半命令：停一下再发一遍，然后整屏清成黑。
+        vTaskDelay(pdMS_TO_TICKS(80));
+        esp_lcd_panel_init(panel_);
+        static uint8_t blank_frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
+        esp_lcd_panel_draw_bitmap(panel_, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, blank_frame);
+
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
