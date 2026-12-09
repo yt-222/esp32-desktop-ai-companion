@@ -247,3 +247,17 @@ python "$env:IDF_PATH\tools\idf.py" -p COM25 -b 921600 flash
 5. 提交并推送，`git ls-remote` 核对远端 SHA。
 
 > 注意：改含中文的 UTF-8 文件一律用 Python `io.open(..., encoding='utf-8')` 或 `write` 工具，**不要**用 PowerShell `Get-Content`/`Set-Content` 往返（会把整篇写成乱码或 `?`）。本文件就曾被这样清空过一次，靠 `git show 9465f02:PROJECT_MEMORY.md` 恢复。
+
+## 12. 显示上电顺序（2026-12-09）
+
+电池供电时 OLED 常比 MCU 晚上电，早期固件把初始化压在 InitializeSh1106Display() 里一次性做完，TaskDelay(350ms) 之后才发初始化，结果冷启动花屏/黑屏，必须手动按 RST。
+
+现在 port/xiaozhi-companion-s3/companion_s3.cc 的顺序改为：
+
+1. esp_lcd_panel_reset 后立即 BringUpPanel(true)：init 重试 3 次 + 清屏 + 画一张开机脸（两只眼 + 微笑）；
+2. 再套差异刷新层、创建 OledDisplay、启动 LVGL；
+3. panel_reinit 任务在 +2 s、+5 s 各补一次 BringUpPanel(false) + 只标记脏区（ForceRedraw 现在只 lv_obj_invalidate）。
+
+坑：ForceRedraw 里直接 lv_refr_now() 会在 4 KB 的小任务栈上跑 LVGL 绘制，2 s 后必崩（backtrace 落在 lv_draw_sw_blend_color_to_rgb565），改成只标脏区后消失。
+
+实测（COM25，0x2658c0）：无 Backtrace、无重启，display re-init passes done @6.07 s，空闲刷新 0.2 flush/s、1.1 pages/s。

@@ -13,6 +13,8 @@
 #include <driver/uart.h>
 #include <esp_lcd_panel_ops.h>
 #include "esp_lcd_panel_interface.h"
+#include <lvgl.h>
+#include <esp_lvgl_port.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_sh1106.h>
 #include <freertos/FreeRTOS.h>
@@ -54,6 +56,7 @@ esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int
 
     const int width = x_end - x_start;
     const auto *src = static_cast<const uint8_t *>(color_data);
+    int written = 0;
 
     for (int page = y_start / 8; page < y_end / 8; ++page) {
         const uint8_t *row = src + (page - y_start / 8) * width;
@@ -72,8 +75,34 @@ esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int
             return err;
         }
         memcpy(dst, row, width);
+        ++written;
     }
     self->valid = true;
+
+    // 诊断：统计每秒真的写了多少页，用来区分"面板在闪"与"UI 在变"
+    static uint32_t stat_frames = 0;
+    static uint32_t stat_pages = 0;
+    static int64_t stat_since = 0;
+    ++stat_frames;
+    stat_pages += written;
+    int64_t now_us = esp_timer_get_time();
+    if (stat_since == 0) {
+        stat_since = now_us;
+    } else if (now_us - stat_since > 5000000) {
+        float secs = (now_us - stat_since) / 1000000.0f;
+        ESP_LOGI(TAG, "display load: %.1f flush/s, %.1f pages/s", stat_frames / secs, stat_pages / secs);
+        stat_frames = 0;
+        stat_pages = 0;
+        stat_since = now_us;
+    }
+
+    // 一页都没写时不会触发 panel IO 的 trans-done 回调，必须自己把 flush 结束信号补上。
+    if (written == 0) {
+        lv_display_t *disp = lv_display_get_default();
+        if (disp != nullptr) {
+            lv_display_flush_ready(disp);
+        }
+    }
     return ESP_OK;
 }
 
@@ -106,6 +135,52 @@ esp_lcd_panel_handle_t make_diff_panel(esp_lcd_panel_handle_t real, esp_lcd_pane
 
 }  // namespace
 
+
+namespace {
+
+// 开机第一帧：一张简单的脸，用来在 LVGL 起来之前就点亮屏幕
+inline void fb_px(uint8_t *fb, int x, int y, bool on)
+{
+    if (x < 0 || x >= DISPLAY_WIDTH || y < 0 || y >= DISPLAY_HEIGHT) {
+        return;
+    }
+    uint8_t bit = 1 << (y & 7);
+    uint8_t *p = fb + (y / 8) * DISPLAY_WIDTH + x;
+    if (on) {
+        *p |= bit;
+    } else {
+        *p &= static_cast<uint8_t>(~bit);
+    }
+}
+
+void fb_disc(uint8_t *fb, int cx, int cy, int r, bool on)
+{
+    for (int dy = -r; dy <= r; ++dy) {
+        for (int dx = -r; dx <= r; ++dx) {
+            if (dx * dx + dy * dy <= r * r) {
+                fb_px(fb, cx + dx, cy + dy, on);
+            }
+        }
+    }
+}
+
+void DrawBootFace(uint8_t *fb)
+{
+    fb_disc(fb, 44, 28, 12, true);
+    fb_disc(fb, 84, 28, 12, true);
+    fb_disc(fb, 44, 30, 4, false);
+    fb_disc(fb, 84, 30, 4, false);
+    // 微笑：一段下弯的弧
+    for (int x = 52; x <= 76; ++x) {
+        int t = x - 64;
+        int y = 44 + (t * t) / 26;
+        fb_px(fb, x, y, true);
+        fb_px(fb, x, y + 1, true);
+    }
+}
+
+}  // namespace
+
 class CompanionS3Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_ = nullptr;
@@ -134,7 +209,7 @@ private:
         // 冷上电（拔电再插）时面板内部 POR / 电荷泵还没就绪，太早发初始化命令会被丢弃，
         // 表现为「一通电满屏雪花，按一下 RST 就正常」——因为第二次启动时面板早已上电稳定。
         // 这里先等电源稳定，再初始化两遍并清屏，兼容慢上电的面板。
-        vTaskDelay(pdMS_TO_TICKS(350));
+        vTaskDelay(pdMS_TO_TICKS(120));
 
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
@@ -166,43 +241,64 @@ private:
 
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
 
-        bool inited = false;
-        for (int attempt = 0; attempt < 3 && !inited; ++attempt) {
-            if (esp_lcd_panel_init(panel_) == ESP_OK) {
-                inited = true;
-            } else {
-                ESP_LOGW(TAG, "display init attempt %d failed, retrying", attempt + 1);
-                vTaskDelay(pdMS_TO_TICKS(120));
-            }
-        }
-        if (!inited) {
-            ESP_LOGE(TAG, "Failed to initialize display");
-            display_ = new NoDisplay();
-            return;
-        }
-
-        // 慢上电的面板第一遍常常只认一半命令：停一下再发一遍，然后整屏清成黑。
-        vTaskDelay(pdMS_TO_TICKS(80));
-        esp_lcd_panel_init(panel_);
-        static uint8_t blank_frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
-        for (int page = 0; page < DISPLAY_HEIGHT / 8; ++page) {
-            esp_lcd_panel_io_tx_param(panel_io_, 0xB0 | page, nullptr, 0);
-            esp_lcd_panel_io_tx_param(panel_io_, 0x02, nullptr, 0);  // column offset of the 132-column RAM
-            esp_lcd_panel_io_tx_param(panel_io_, 0x10, nullptr, 0);
-            esp_err_t err = esp_lcd_panel_io_tx_color(panel_io_, -1, blank_frame, DISPLAY_WIDTH);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "blank page %d failed: %s", page, esp_err_to_name(err));
-            }
-        }
-
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, false));
-        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
+        // 先把屏幕点亮并画一张脸，再去初始化 LVGL / Wi-Fi：电池供电时面板可能比 MCU 晚上电，
+        // 所以 2 s 和 5 s 时各再补一次初始化（幂等，约 40 ms）。
+        BringUpPanel(true);
 
         // 套上差异刷新层：画面没变就不发 I2C，避免持续整屏刷新造成的闪烁
         panel_ = make_diff_panel(panel_, panel_io_);
 
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+
+        xTaskCreate([](void *arg) {
+            auto *self = static_cast<CompanionS3Board *>(arg);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            self->BringUpPanel(false);
+            self->ForceRedraw();
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            self->BringUpPanel(false);
+            self->ForceRedraw();
+            ESP_LOGI(TAG, "display re-init passes done");
+            vTaskDelete(nullptr);
+        }, "panel_reinit", 6144, this, 3, nullptr);
+    }
+
+    void BringUpPanel(bool draw_boot_face) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (esp_lcd_panel_init(panel_) == ESP_OK) {
+                break;
+            }
+            ESP_LOGW(TAG, "display init attempt %d failed", attempt + 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        esp_lcd_panel_invert_color(panel_, false);
+        esp_lcd_panel_disp_on_off(panel_, true);
+
+        static uint8_t frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
+        memset(frame, 0, sizeof(frame));
+        if (draw_boot_face) {
+            DrawBootFace(frame);
+        }
+        for (int page = 0; page < DISPLAY_HEIGHT / 8; ++page) {
+            esp_lcd_panel_io_tx_param(panel_io_, 0xB0 | page, nullptr, 0);
+            esp_lcd_panel_io_tx_param(panel_io_, 0x02, nullptr, 0);
+            esp_lcd_panel_io_tx_param(panel_io_, 0x10, nullptr, 0);
+            esp_lcd_panel_io_tx_color(panel_io_, -1, frame + page * DISPLAY_WIDTH, DISPLAY_WIDTH);
+        }
+        g_diff_panel.valid = false;  // 面板 RAM 已被重写，下一帧必须全量画
+    }
+
+    // 只做“标记脏区”，真正的绘制交给 LVGL 自己的任务：
+    // 在别的小栈任务里跑 lv_refr_now 会把绘制栈打穿（曾导致 2 s 后必崩）。
+    void ForceRedraw() {
+        if (lv_display_get_default() == nullptr) {
+            return;
+        }
+        if (lvgl_port_lock(200)) {
+            lv_obj_invalidate(lv_screen_active());
+            lvgl_port_unlock();
+        }
     }
 
     void InitializeButtons() {
