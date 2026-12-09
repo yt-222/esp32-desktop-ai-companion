@@ -116,6 +116,8 @@ idf.py -p COM25 build flash monitor
 两条路线都已实机跑通语音闭环：自研版首响 2.04 s 且外观层完全自控；小智版交互成熟、灯带与舵机已接回，屏幕表情仍是官方样式。
 外壳结构（阶段 D）未开始，详见 [docs/roadmap.md](docs/roadmap.md)。
 
+最近一次稳定性修复（2026-12-09）：冷启动“花屏 + 全外设卡死”定位为 LVGL `wait_for_flushing` 空转（未调用 `lv_display_flush_ready`），已修复；修复后连续运行 8 分钟 `task_wdt=0`，画面静止时 I2C 零写入。
+
 ## 许可
 
 代码以 [MIT](LICENSE) 许可发布；OLED 点阵字库由 [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC)（CJK）与 [Cascadia Mono](https://github.com/microsoft/cascadia-code)（ASCII）栅格化生成，两者均为 SIL OFL 1.1，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt)。

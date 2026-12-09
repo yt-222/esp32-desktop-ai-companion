@@ -2072,3 +2072,31 @@ State: speaking -> listening            ← 多轮往返
 - 舵机的**实际观感**（摆动幅度、是否会抖、供电是否够）：需要目视。
 - 说话时的点头与语音是否同步：目前是按状态定时，不跟随音量包络。
 
+## 55. 2026-12-09 冷启动“花屏 + 全外设卡死”的根因：LVGL flush_ready 缺失（已修，已验证常态）
+
+现象：电池冷上电后 20–24 秒才“全部正常”；中途 OLED 花屏且持续刷新，灯带/舵机/语音全无响应。
+
+分阶段取证（BootRec 写 NVS，每次启动打印上一次的时间线）：
+- 卡点先从 `stage 5 → stage 6`（20.9 s）移到 `stage 6 → stage 7`（16.6 s），说明阻塞点在“发 I2C 的那一步”；
+- 面板由独立电池供电，冷上电时比 MCU 晚十几秒才应答；`esp_lcd_panel_io_i2c` 的事务是**无限等待**，任何一次早发的 I2C 都会把调用者挂死。
+
+用“不触发复位的附着方式”（`tools/catch_cold_boot.py`，DTR/RTS 全程拉低）抓到真实日志：
+
+```
+E task_wdt:  - IDLE1 (CPU 1)
+E task_wdt:  CPU 1: taskLVGL
+Backtrace: lv_refr.c:1462 wait_for_flushing
+E Display: Failed to lock display
+```
+
+**根因**：面板未就绪时差异层把整帧丢弃，却没有调用 `lv_display_flush_ready()`；LVGL 在 `wait_for_flushing` 里死等，占满 CPU 1 → IDLE1 饿死 → 每 10 s 任务看门狗 → 其它任务全被拖死，屏幕被反复重画成花屏。
+
+修复（`port/xiaozhi-companion-s3/companion_s3.cc`）：
+1. `NotifyFlushDone()`：所有没真正发 I2C 的分支（面板未就绪 / 整帧无变化 / 写失败）补一次 `lv_display_flush_ready()`；
+2. 启动顺序改为“先建总线与面板对象、套差异层、建显示对象（都不发 I2C）”，`PanelReady()` 探测通过才 reset/init/画脸，否则直接返回；
+3. 后台任务每 500 ms 探一次（最长 60 s），面板应答后自动点亮 + 全量重画；
+4. 差异层转发（init/reset/息屏等）也加 `g_panel_ready` 闸门，避免后台任务偷偷卡总线。
+
+验证：修复后连续运行 8 分多钟，`task_wdt=0`、`wait_for_flushing=0`，画面静止时 `display load 0.0 flush/s`（完全不写 I2C）；用户确认灯带/舵机/唤醒/屏幕表情均正常。
+
+未验证：真正的“断电冷启动”全流程复验——面板独立电池，预计屏幕仍要等它自己上电 15–20 s 才亮（但那期间系统已可用）。

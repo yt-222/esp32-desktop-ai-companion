@@ -13,6 +13,9 @@
 #include <driver/uart.h>
 #include <esp_lcd_panel_ops.h>
 #include "esp_lcd_panel_interface.h"
+#include <nvs.h>
+#include <nvs_flash.h>
+#include <esp_system.h>
 #include <lvgl.h>
 #include <esp_lvgl_port.h>
 #include <esp_lcd_panel_vendor.h>
@@ -44,11 +47,31 @@ struct DiffPanel {
 };
 
 DiffPanel g_diff_panel;
+bool g_panel_ready = false;
+
+// LVGL 的 flush_ready 是靠 panel_io 的 on_color_trans_done 回调触发的。
+// 只要这一帧没有真正发 I2C（面板没就绪 / 整帧没变化 / 写失败），
+// 就必须补一次，否则 lv_refr 会卡在 wait_for_flushing 里空转，把 IDLE 饿死触发看门狗。
+void NotifyFlushDone()
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (disp != nullptr) {
+        lv_display_flush_ready(disp);
+    }
+}
 
 esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int x_end, int y_end,
                            const void *color_data)
 {
     auto *self = reinterpret_cast<DiffPanel *>(panel);
+    if (!g_panel_ready) {
+        // 面板还没应答：这一帧直接丢弃，并让影子缓冲失效，
+        // 等重试任务点亮面板后由 ForceRedraw 全量重画（不能逐行 memcpy，
+        // 影子缓冲是「页」布局，8 行共用同一个字节）。
+        self->valid = false;
+        NotifyFlushDone();
+        return ESP_OK;
+    }
     if (x_start < 0 || x_end > DISPLAY_WIDTH || y_start < 0 || y_end > DISPLAY_HEIGHT ||
         x_start >= x_end || y_start >= y_end || (y_start % 8) != 0 || (y_end % 8) != 0) {
         return esp_lcd_panel_draw_bitmap(self->real, x_start, y_start, x_end, y_end, color_data);
@@ -72,6 +95,7 @@ esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "page %d write failed: %s", page, esp_err_to_name(err));
             self->valid = false;  // 下一次强制全写
+            NotifyFlushDone();
             return err;
         }
         memcpy(dst, row, width);
@@ -106,14 +130,14 @@ esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int
     return ESP_OK;
 }
 
-esp_err_t diff_forward_init(esp_lcd_panel_t *panel) { return esp_lcd_panel_init(reinterpret_cast<DiffPanel *>(panel)->real); }
-esp_err_t diff_forward_reset(esp_lcd_panel_t *panel) { return esp_lcd_panel_reset(reinterpret_cast<DiffPanel *>(panel)->real); }
+esp_err_t diff_forward_init(esp_lcd_panel_t *panel) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_init(reinterpret_cast<DiffPanel *>(panel)->real); }
+esp_err_t diff_forward_reset(esp_lcd_panel_t *panel) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_reset(reinterpret_cast<DiffPanel *>(panel)->real); }
 esp_err_t diff_forward_del(esp_lcd_panel_t *panel) { return ESP_OK; }
-esp_err_t diff_forward_invert(esp_lcd_panel_t *panel, bool v) { return esp_lcd_panel_invert_color(reinterpret_cast<DiffPanel *>(panel)->real, v); }
+esp_err_t diff_forward_invert(esp_lcd_panel_t *panel, bool v) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_invert_color(reinterpret_cast<DiffPanel *>(panel)->real, v); }
 esp_err_t diff_forward_mirror(esp_lcd_panel_t *panel, bool mx, bool my) { return esp_lcd_panel_mirror(reinterpret_cast<DiffPanel *>(panel)->real, mx, my); }
-esp_err_t diff_forward_swap(esp_lcd_panel_t *panel, bool on) { return esp_lcd_panel_swap_xy(reinterpret_cast<DiffPanel *>(panel)->real, on); }
-esp_err_t diff_forward_gap(esp_lcd_panel_t *panel, int x, int y) { return esp_lcd_panel_set_gap(reinterpret_cast<DiffPanel *>(panel)->real, x, y); }
-esp_err_t diff_forward_power(esp_lcd_panel_t *panel, bool off) { return esp_lcd_panel_disp_on_off(reinterpret_cast<DiffPanel *>(panel)->real, off); }
+esp_err_t diff_forward_swap(esp_lcd_panel_t *panel, bool on) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_swap_xy(reinterpret_cast<DiffPanel *>(panel)->real, on); }
+esp_err_t diff_forward_gap(esp_lcd_panel_t *panel, int x, int y) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_set_gap(reinterpret_cast<DiffPanel *>(panel)->real, x, y); }
+esp_err_t diff_forward_power(esp_lcd_panel_t *panel, bool off) { if (!g_panel_ready) return ESP_OK; return esp_lcd_panel_disp_on_off(reinterpret_cast<DiffPanel *>(panel)->real, off); }
 
 esp_lcd_panel_handle_t make_diff_panel(esp_lcd_panel_handle_t real, esp_lcd_panel_io_handle_t io)
 {
@@ -181,11 +205,119 @@ void DrawBootFace(uint8_t *fb)
 
 }  // namespace
 
+
+namespace {
+
+// 记录每次启动的复位原因和进入固件的时间点（NVS 掉电不丢），
+// 用来验证“冷上电 25 秒”到底是反复重启还是别的。
+struct BootRec {
+    uint8_t reason;
+    uint8_t pad[3];
+    uint32_t ms;
+};
+
+void LogBootHistory(const char *tag)
+{
+    nvs_handle_t h;
+    if (nvs_flash_init() != ESP_OK && nvs_flash_init() != ESP_ERR_NVS_NO_FREE_PAGES) {
+        // 忽略：NVS 还没准备好的话只是没有历史可看
+    }
+    if (nvs_open("companion", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    BootRec recs[16];
+    size_t len = sizeof(recs);
+    if (nvs_get_blob(h, "boots", recs, &len) != ESP_OK) {
+        len = 0;
+    }
+    int n = len / sizeof(BootRec);
+    ESP_LOGI(tag, "boot reason=%d at %lld ms, history=%d",
+             (int)esp_reset_reason(), (long long)(esp_timer_get_time() / 1000), n);
+    for (int i = 0; i < n; ++i) {
+        ESP_LOGI(tag, "  boot #%d reason=%d at %lu ms", i + 1, (int)recs[i].reason,
+                 (unsigned long)recs[i].ms);
+    }
+    if (n == 16) {
+        memmove(&recs[0], &recs[1], sizeof(BootRec) * 15);
+        n = 15;
+    }
+    recs[n].reason = (uint8_t)esp_reset_reason();
+    recs[n].ms = (uint32_t)(esp_timer_get_time() / 1000);
+    uint32_t boot_total = 0;
+    uint32_t power_total = 0;
+    nvs_get_u32(h, "boot_total", &boot_total);
+    nvs_get_u32(h, "power_total", &power_total);
+    boot_total += 1;
+    if (esp_reset_reason() == ESP_RST_POWERON) {
+        power_total += 1;
+    }
+    nvs_set_u32(h, "boot_total", boot_total);
+    nvs_set_u32(h, "power_total", power_total);
+    nvs_set_blob(h, "boots", recs, sizeof(BootRec) * (n + 1));
+    nvs_commit(h);
+    ESP_LOGW(tag, "boot counters: total=%lu power_on=%lu", (unsigned long)boot_total,
+             (unsigned long)power_total);
+    nvs_close(h);
+}
+
+}  // namespace
+
+
+namespace {
+
+// 冷启动时没有串口可看：把“走到第几步、什么时候”写进 NVS，
+// 下次连上 USB 就能看到上一次上电卡在哪一步。
+void TraceStage(const char *tag, uint32_t stage)
+{
+    nvs_handle_t h;
+    if (nvs_open("companion", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    uint32_t marks[20];
+    size_t len = sizeof(marks);
+    if (nvs_get_blob(h, "tr", marks, &len) != ESP_OK || len != sizeof(marks)) {
+        for (int i = 0; i < 20; ++i) {
+            marks[i] = 0xFFFFFFFF;
+        }
+    }
+    if (stage < 10) {
+        marks[stage * 2] = stage;
+        marks[stage * 2 + 1] = (uint32_t)(esp_timer_get_time() / 1000);
+    }
+    nvs_set_blob(h, "tr", marks, sizeof(marks));
+    nvs_commit(h);
+    nvs_close(h);
+    ESP_LOGI(tag, "trace stage=%lu at %lld ms", (unsigned long)stage,
+             (long long)(esp_timer_get_time() / 1000));
+}
+
+void PrintLastTrace(const char *tag)
+{
+    nvs_handle_t h;
+    if (nvs_open("companion", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint32_t marks[20];
+    size_t len = sizeof(marks);
+    if (nvs_get_blob(h, "tr", marks, &len) == ESP_OK && len == sizeof(marks)) {
+        for (int stage = 0; stage < 10; ++stage) {
+            if (marks[stage * 2] != 0xFFFFFFFF) {
+                ESP_LOGW(tag, "previous boot: stage %d at %lu ms", stage,
+                         (unsigned long)marks[stage * 2 + 1]);
+            }
+        }
+    }
+    nvs_close(h);
+}
+
+}  // namespace
+
 class CompanionS3Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
+    esp_lcd_panel_handle_t real_panel_ = nullptr;
     Display* display_ = nullptr;
     Button boot_button_;
 
@@ -226,6 +358,7 @@ private:
             },
         };
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io_));
+    TraceStage(TAG, 3);
 
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
@@ -238,42 +371,75 @@ private:
 
         ESP_LOGI(TAG, "Install SH1106 driver");
         ESP_ERROR_CHECK(esp_lcd_new_panel_sh1106(panel_io_, &panel_config, &panel_));
+        real_panel_ = panel_;
+    TraceStage(TAG, 5);
 
-        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_));
-
-        // 先把屏幕点亮并画一张脸，再去初始化 LVGL / Wi-Fi：电池供电时面板可能比 MCU 晚上电，
-        // 所以 2 s 和 5 s 时各再补一次初始化（幂等，约 40 ms）。
-        BringUpPanel(true);
-
-        // 套上差异刷新层：画面没变就不发 I2C，避免持续整屏刷新造成的闪烁
-        panel_ = make_diff_panel(panel_, panel_io_);
-
+        // 先套差异刷新层、再创建显示对象——这两步不发 I2C 事务，
+        // 所以可以在「面板还没上电」的情况下安全完成，让系统立刻跑起来。
+        panel_ = make_diff_panel(real_panel_, panel_io_);
+        g_diff_panel.real = nullptr;   // 点亮成功后才挂上真实面板，之前的写入全部丢弃
         display_ = new OledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        TraceStage(TAG, 7);
+
+        // 面板应答才碰 I2C：esp_lcd_panel_io_i2c 的事务是无限等待的，
+        // 单独电池供电的面板可能比 MCU 晚十几秒上线，早一步就会把启动卡满。
+        if (PanelReady()) {
+            esp_lcd_panel_reset(real_panel_);
+            BringUpPanel(true);
+        } else {
+            ESP_LOGW(TAG, "panel offline at boot (%lld ms); retry task will bring it up later",
+                     (long long)(esp_timer_get_time() / 1000));
+        }
+        TraceStage(TAG, 6);
 
         xTaskCreate([](void *arg) {
             auto *self = static_cast<CompanionS3Board *>(arg);
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            self->BringUpPanel(false);
-            self->ForceRedraw();
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            self->BringUpPanel(false);
-            self->ForceRedraw();
+            // 面板晚到就每 500 ms 探一次，直到它应答（最长 60 s），期间不挡启动
+            for (int tries = 0; tries < 120; ++tries) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                if (!self->PanelReady()) {
+                    continue;
+                }
+                ESP_LOGW(TAG, "panel responded at %lld ms; bringing it up",
+                         (long long)(esp_timer_get_time() / 1000));
+                self->BringUpPanel(tries < 2);
+                self->ForceRedraw();
+                break;
+            }
             ESP_LOGI(TAG, "display re-init passes done");
             vTaskDelete(nullptr);
         }, "panel_reinit", 6144, this, 3, nullptr);
     }
 
+    // 面板独立电池供电，冷上电时它可能比 MCU 晚 20 s 才响应 I2C。
+    // esp_lcd_panel_io_i2c 内部事务是无限等待的，直接 init 会把整个启动卡住，
+    // 所以先用带超时的 probe 探一下，没就绪就跳过，交给重试任务。
+    bool PanelReady() {
+        return i2c_master_probe(display_i2c_bus_, 0x3C, 100) == ESP_OK;
+    }
+
     void BringUpPanel(bool draw_boot_face) {
+        int64_t t_begin = esp_timer_get_time();
+        if (!PanelReady()) {
+            ESP_LOGW(TAG, "panel not responding yet at %lld ms; defer bring-up",
+                     (long long)(esp_timer_get_time() / 1000));
+            return;
+        }
+        esp_lcd_panel_reset(real_panel_);
         for (int attempt = 0; attempt < 3; ++attempt) {
-            if (esp_lcd_panel_init(panel_) == ESP_OK) {
+            if (esp_lcd_panel_init(real_panel_) == ESP_OK) {
                 break;
             }
             ESP_LOGW(TAG, "display init attempt %d failed", attempt + 1);
             vTaskDelay(pdMS_TO_TICKS(100));
         }
-        esp_lcd_panel_invert_color(panel_, false);
-        esp_lcd_panel_disp_on_off(panel_, true);
+        ESP_LOGW(TAG, "timing: panel_init done at %lld ms (took %lld ms)",
+                 (long long)(esp_timer_get_time() / 1000),
+                 (long long)((esp_timer_get_time() - t_begin) / 1000));
+        esp_lcd_panel_invert_color(real_panel_, false);
+        esp_lcd_panel_disp_on_off(real_panel_, true);
+        ESP_LOGW(TAG, "timing: disp_on done at %lld ms", (long long)(esp_timer_get_time() / 1000));
 
         static uint8_t frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
         memset(frame, 0, sizeof(frame));
@@ -284,9 +450,20 @@ private:
             esp_lcd_panel_io_tx_param(panel_io_, 0xB0 | page, nullptr, 0);
             esp_lcd_panel_io_tx_param(panel_io_, 0x02, nullptr, 0);
             esp_lcd_panel_io_tx_param(panel_io_, 0x10, nullptr, 0);
+            int64_t t_page = esp_timer_get_time();
             esp_lcd_panel_io_tx_color(panel_io_, -1, frame + page * DISPLAY_WIDTH, DISPLAY_WIDTH);
+            if (page < 2) {
+                ESP_LOGW(TAG, "timing: page %d at %lld ms (took %lld ms)", page,
+                         (long long)(esp_timer_get_time() / 1000),
+                         (long long)((esp_timer_get_time() - t_page) / 1000));
+            }
         }
+        ESP_LOGW(TAG, "timing: frame flushed at %lld ms (bring-up took %lld ms)",
+                 (long long)(esp_timer_get_time() / 1000),
+                 (long long)((esp_timer_get_time() - t_begin) / 1000));
+        g_diff_panel.real = real_panel_;
         g_diff_panel.valid = false;  // 面板 RAM 已被重写，下一帧必须全量画
+        g_panel_ready = true;
     }
 
     // 只做“标记脏区”，真正的绘制交给 LVGL 自己的任务：
@@ -384,11 +561,17 @@ private:
 
 public:
     CompanionS3Board() : boot_button_(BOOT_BUTTON_GPIO) {
+        LogBootHistory(TAG);
+        PrintLastTrace(TAG);
+        TraceStage(TAG, 1);
         InitializeDisplayI2c();
+        TraceStage(TAG, 4);
         InitializeSh1106Display();
+        TraceStage(TAG, 8);
         InitializeButtons();
         InitializeAsrWake();
         CompanionMotion::GetInstance().Init(GPIO_NUM_10, GPIO_NUM_11);
+        TraceStage(TAG, 9);
     }
 
     virtual AudioCodec* GetAudioCodec() override {
