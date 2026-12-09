@@ -121,3 +121,13 @@ idf.py -p COM25 build flash monitor
 ## 许可
 
 代码以 [MIT](LICENSE) 许可发布；OLED 点阵字库由 [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC)（CJK）与 [Cascadia Mono](https://github.com/microsoft/cascadia-code)（ASCII）栅格化生成，两者均为 SIL OFL 1.1，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt)。
+
+### Known issue: cold-boot OLED delay (2026-12-09)
+
+On a true power-on the panel stays dark for about 23 s (3.3 V and 5 V both), while the
+firmware is usable after ~3 s. Serial traces show the panel ACKed I2C at 502 ms and the
+first frame finished at 705 ms, and a diagnostic build that re-initialised the panel every
+second for 30 s still lit up only at ~23 s — so this is the module's own power-on
+behaviour, not the firmware. The firmware now applies the vendor CH1116 registers
+(`0xD9=0xF1, 0xDA=0x12, 0xDB=0x30, 0x8D=0x94`) and repaints the whole screen at 2/5/10/20/40 s
+so the content is correct the moment the panel wakes.

@@ -48,6 +48,7 @@ struct DiffPanel {
 
 DiffPanel g_diff_panel;
 bool g_panel_ready = false;
+static int64_t s_last_probe_log_ms = -10000;
 
 // LVGL 的 flush_ready 是靠 panel_io 的 on_color_trans_done 回调触发的。
 // 只要这一帧没有真正发 I2C（面板没就绪 / 整帧没变化 / 写失败），
@@ -395,17 +396,35 @@ private:
 
         xTaskCreate([](void *arg) {
             auto *self = static_cast<CompanionS3Board *>(arg);
-            // 面板晚到就每 500 ms 探一次，直到它应答（最长 60 s），期间不挡启动
-            for (int tries = 0; tries < 120; ++tries) {
+            // 两件事：
+            //  1. 面板晚到就每 500 ms 探一次，直到它应答（最长 60 s），期间不挡启动；
+            //  2. 面板早应答也可能吃进垃圾（电源没稳时 I2C 能 ACK、指令却被忽略），
+            //     所以开机后几个时间点各整屏重画一次，把面板里的残影盖掉。
+            static const int64_t kSettleMs[] = {2000, 5000, 10000, 20000, 40000};
+            size_t next_settle = 0;
+            // 启动路径已经点亮过就别再 init 一次，否则会多一次白闪
+            bool brought_up = g_panel_ready;
+            for (int tick = 0; tick < 120; ++tick) {
                 vTaskDelay(pdMS_TO_TICKS(500));
-                if (!self->PanelReady()) {
+                int64_t now_ms = esp_timer_get_time() / 1000;
+                if (!brought_up && self->PanelReady()) {
+                    ESP_LOGW(TAG, "panel responded at %lld ms; bringing it up", (long long)now_ms);
+                    self->BringUpPanel(true);
+                    g_diff_panel.valid = false;
+                    self->ForceRedraw();
+                    brought_up = true;
+                }
+                if (!brought_up) {
                     continue;
                 }
-                ESP_LOGW(TAG, "panel responded at %lld ms; bringing it up",
-                         (long long)(esp_timer_get_time() / 1000));
-                self->BringUpPanel(tries < 2);
-                self->ForceRedraw();
-                break;
+                if (next_settle < sizeof(kSettleMs) / sizeof(kSettleMs[0]) &&
+                    now_ms >= kSettleMs[next_settle]) {
+                    g_diff_panel.valid = false;   // 丢掉“屏幕已经画过”的假设
+                    self->ForceRedraw();
+                    ESP_LOGW(TAG, "settle repaint #%u at %lld ms",
+                             (unsigned)(next_settle + 1), (long long)now_ms);
+                    next_settle++;
+                }
             }
             ESP_LOGI(TAG, "display re-init passes done");
             vTaskDelete(nullptr);
@@ -416,7 +435,13 @@ private:
     // esp_lcd_panel_io_i2c 内部事务是无限等待的，直接 init 会把整个启动卡住，
     // 所以先用带超时的 probe 探一下，没就绪就跳过，交给重试任务。
     bool PanelReady() {
-        return i2c_master_probe(display_i2c_bus_, 0x3C, 100) == ESP_OK;
+        esp_err_t err = i2c_master_probe(display_i2c_bus_, 0x3C, 100);
+        if (err != ESP_OK && s_last_probe_log_ms + 5000 < esp_timer_get_time() / 1000) {
+            s_last_probe_log_ms = esp_timer_get_time() / 1000;
+            ESP_LOGW(TAG, "panel probe at %lld ms: no answer (%s)",
+                     (long long)s_last_probe_log_ms, esp_err_to_name(err));
+        }
+        return err == ESP_OK;
     }
 
     void BringUpPanel(bool draw_boot_face) {
@@ -437,6 +462,17 @@ private:
         ESP_LOGW(TAG, "timing: panel_init done at %lld ms (took %lld ms)",
                  (long long)(esp_timer_get_time() / 1000),
                  (long long)((esp_timer_get_time() - t_begin) / 1000));
+        // 卖家给的 CH1116 初始化表里有几个 SH1106 默认值不同的寄存器
+        // （预充电 0xD9=F1、COM 引脚 0xDA=12、VCOMH 0xDB=30、电荷泵 0x8D=94），
+        // 这块 4 针模块多数是 CH1116，按卖家的值再补一遍更稳。
+        static const uint8_t kVendorCmds[][2] = {
+            {0xD9, 0xF1}, {0xDA, 0x12}, {0xDB, 0x30}, {0x8D, 0x94},
+        };
+        for (size_t i = 0; i < sizeof(kVendorCmds) / sizeof(kVendorCmds[0]); ++i) {
+            uint8_t buf[2] = {0x00, kVendorCmds[i][1]};
+            (void)kVendorCmds[i][0];
+            esp_lcd_panel_io_tx_param(panel_io_, kVendorCmds[i][0], &buf[1], 1);
+        }
         esp_lcd_panel_invert_color(real_panel_, false);
         esp_lcd_panel_disp_on_off(real_panel_, true);
         ESP_LOGW(TAG, "timing: disp_on done at %lld ms", (long long)(esp_timer_get_time() / 1000));
