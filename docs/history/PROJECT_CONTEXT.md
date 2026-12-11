@@ -2119,3 +2119,28 @@ E Display: Failed to lock display
 - 资料出处：卖家 `1.3寸OLED.zip`（含 SH1106 与 CH1116 两套代码与规格书）。
 
 **待验证（硬件）**：换同款模块 / 面板独立 5V 供电 / 用 GPIO + PMOS 给面板做受控上电，看 23 秒是否消失。
+
+## 58. 换新 OLED（亿阳 G1030OLEDMK-4P-W）：按规格书改 CH1116 初始化 + 总线自检
+
+**触发**：旧屏冷启动 23 s（§57 判定为屏体过热退化），用户换了新模块。
+
+**改了什么**（`port/xiaozhi-companion-s3/companion_s3.cc` → `BringUpPanel()`）：
+
+- 原来补的是上一家卖家的 CH1116 零散寄存器（0xD9/0xDA/0xDB/0x8D）；新模块规格书 p.8 上电流程是 **0xAD 0x8A 开电荷泵 + 0x33 设 VPP**，与 SH1106 的 0x8D 不同。现按规格书整段下发：
+  `0xAE → 0xD3 0x00 → 0x40 → 0xAD 0x8A → 0xA1 → 0xC8 → 0xDA 0x12 → 0xA6 → 0x33 → 0xA8 0x3F → 0xD5 0x80 → 0x81 0xFF → 0xD9 0x1F → 0xDB 0x40 → 0xAF`，随后 `vTaskDelay(100 ms)` 再写显示数据（规格书要求）。
+- 探测失败时**扫一遍 I2C 总线**（0x08–0x77，前三次），把"没接好 / 地址不对 / 没供电"区分开。
+
+**构建/烧录**：`xiaozhi.bin` = **0x266630 = 2,516,528 B**，分区余量 39%；`idf.py -p COM25 -b 921600 flash` 五段哈希全部 verified。
+
+**实测（2026-12-11 15:19，未接新屏）**：
+
+```
+W (638)  panel probe at 473 ms: no answer (ESP_ERR_NOT_FOUND)
+W (648)  i2c scan: no device on the bus      ← 上电瞬间总线上什么都没有
+W (5678) i2c scan: 0x28 0x2D                 ← 5.5 s 后出现随机地址
+W (10688) i2c scan: 0x74                     ← 10.5 s 又变
+```
+
+随机地址、且每次不同 = 典型**悬空总线**（模块未接/未供电/线序不对），不是真设备。等新屏接好后应看到 `i2c scan: 0x3C` + `timing: panel_init done`。
+
+**待验证**：新屏冷启动三次，确认 1–3 s 内亮脸（不闪花屏）。

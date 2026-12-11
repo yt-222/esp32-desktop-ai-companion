@@ -2,6 +2,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，本项目按里程碑而非语义化版本推进。
 
+## 2026-12-11 新 OLED：CH1116 初始化 + I2C 总线自检
+
+- `port/xiaozhi-companion-s3/companion_s3.cc`：按亿阳 G1030OLEDMK-4P-W 规格书 p.8 整段下发 CH1116 上电序列（`0xAD 0x8A` 电荷泵、`0x33` VPP），替换旧的零散寄存器补丁。
+- 面板探测失败时扫描 I2C 总线，前三次打印 `i2c scan: ...`，用于区分接线/供电/地址问题。
+- 构建 `0x266630`，已烧 COM25。
+
 ## [Unreleased]
 
 ### Added

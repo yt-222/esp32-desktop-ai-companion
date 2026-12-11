@@ -440,6 +440,23 @@ private:
             s_last_probe_log_ms = esp_timer_get_time() / 1000;
             ESP_LOGW(TAG, "panel probe at %lld ms: no answer (%s)",
                      (long long)s_last_probe_log_ms, esp_err_to_name(err));
+            // 前三次失败时扫一遍总线，把"线没接好/地址不对/模块没供电"区分开
+            static int s_scan_budget = 3;
+            if (s_scan_budget > 0) {
+                --s_scan_budget;
+                char found[96] = {0};
+                size_t used = 0;
+                for (uint8_t addr = 0x08; addr < 0x78; ++addr) {
+                    if (i2c_master_probe(display_i2c_bus_, addr, 10) == ESP_OK) {
+                        used += snprintf(found + used, sizeof(found) - used,
+                                         used ? " 0x%02X" : "0x%02X", addr);
+                        if (used >= sizeof(found) - 8) {
+                            break;
+                        }
+                    }
+                }
+                ESP_LOGW(TAG, "i2c scan: %s", used ? found : "no device on the bus");
+            }
         }
         return err == ESP_OK;
     }
@@ -462,17 +479,40 @@ private:
         ESP_LOGW(TAG, "timing: panel_init done at %lld ms (took %lld ms)",
                  (long long)(esp_timer_get_time() / 1000),
                  (long long)((esp_timer_get_time() - t_begin) / 1000));
-        // 卖家给的 CH1116 初始化表里有几个 SH1106 默认值不同的寄存器
-        // （预充电 0xD9=F1、COM 引脚 0xDA=12、VCOMH 0xDB=30、电荷泵 0x8D=94），
-        // 这块 4 针模块多数是 CH1116，按卖家的值再补一遍更稳。
-        static const uint8_t kVendorCmds[][2] = {
-            {0xD9, 0xF1}, {0xDA, 0x12}, {0xDB, 0x30}, {0x8D, 0x94},
+        // 新模块是深圳亿阳 G1030OLEDMK-4P-W（规格书 p.8 的上电流程）：
+        // 它是 CH1116 时序——电荷泵用 0xAD 0x8A（不是 SH1106 的 0x8D），
+        // 还要 0x33 设 VPP。esp_lcd 的 SH1106 驱动发的 0x8D 对它无效，
+        // 所以驱动 init 之后按规格书整段再走一遍。
+        struct PanelCmd {
+            uint8_t cmd;
+            uint8_t argc;
+            uint8_t arg;
         };
-        for (size_t i = 0; i < sizeof(kVendorCmds) / sizeof(kVendorCmds[0]); ++i) {
-            uint8_t buf[2] = {0x00, kVendorCmds[i][1]};
-            (void)kVendorCmds[i][0];
-            esp_lcd_panel_io_tx_param(panel_io_, kVendorCmds[i][0], &buf[1], 1);
+        static const PanelCmd kPanelInit[] = {
+            {0xAE, 0, 0x00},  // display off
+            {0xD3, 1, 0x00},  // display offset 0
+            {0x40, 0, 0x00},  // start line 0
+            {0xAD, 1, 0x8A},  // charge pump on (CH1116)
+            {0xA1, 0, 0x00},  // segment remap
+            {0xC8, 0, 0x00},  // COM scan direction
+            {0xDA, 1, 0x12},  // COM pins hardware config
+            {0xA6, 0, 0x00},  // normal display
+            {0x33, 0, 0x00},  // set VPP
+            {0xA8, 1, 0x3F},  // multiplex ratio 1/64
+            {0xD5, 1, 0x80},  // clock divide / osc
+            {0x81, 1, 0xFF},  // contrast
+            {0xD9, 1, 0x1F},  // pre-charge period
+            {0xDB, 1, 0x40},  // VCOMH deselect
+            {0xAF, 0, 0x00},  // display on
+        };
+        for (size_t i = 0; i < sizeof(kPanelInit) / sizeof(kPanelInit[0]); ++i) {
+            uint8_t arg = kPanelInit[i].arg;
+            esp_lcd_panel_io_tx_param(panel_io_, kPanelInit[i].cmd,
+                                      kPanelInit[i].argc ? &arg : nullptr,
+                                      kPanelInit[i].argc);
         }
+        // 规格书建议 0xAF 之后延时 100 ms 再做显示数据写入
+        vTaskDelay(pdMS_TO_TICKS(100));
         esp_lcd_panel_invert_color(real_panel_, false);
         esp_lcd_panel_disp_on_off(real_panel_, true);
         ESP_LOGW(TAG, "timing: disp_on done at %lld ms", (long long)(esp_timer_get_time() / 1000));
