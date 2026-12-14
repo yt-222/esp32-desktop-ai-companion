@@ -261,3 +261,24 @@ python "$env:IDF_PATH\tools\idf.py" -p COM25 -b 921600 flash
 坑：ForceRedraw 里直接 lv_refr_now() 会在 4 KB 的小任务栈上跑 LVGL 绘制，2 s 后必崩（backtrace 落在 lv_draw_sw_blend_color_to_rgb565），改成只标脏区后消失。
 
 实测（COM25，0x2658c0）：无 Backtrace、无重启，display re-init passes done @6.07 s，空闲刷新 0.2 flush/s、1.1 pages/s。
+
+## 13. OLED 显示链路（2026-12-14 已通，四个坑）
+
+**当前可用配置（不要再动）**：文件 `F:\espidf\xiaozhi\main\boards\companion-s3\companion_s3.cc`
+
+| 项 | 结论 |
+|---|---|
+| 初始化 | `PanelVendorInit()`：照抄卖家 51 例程 18 条（页寻址 `0x20 0x10`、`0xC8`、列偏移 2、`0xA8 0x3F`、`0xD9 0x22`、`0xDA 0x12`、`0xDB 0x20`、`0x8D 0x14`、100 ms 后 `0xAF`）|
+| 数据格式 | flush 收到的 `oled_buffer` **已是页格式**（`esp_lvgl_port` 的 `_lvgl_port_transform_monochrome()` 转过了），**禁止再转置** |
+| 极性 | `1 = 亮`，**不要取反**（取反会白底黑字）|
+| 写入 | 每页 `0xB0|page` + `0x02` + `0x10`，再写 128 字节 |
+| 开机 | 不画开机图，屏幕保持黑，直接交给 LVGL |
+
+**四个坑（按出现顺序）**：
+1. 用 CH1116 的初始化表（`0xAD 0x8A`/`0xD9 0xF1`/`0xDB 0x30`）→ 16×8 实心块只亮 4 行（隔行）。
+2. 对已是页格式的 `oled_buffer` 再转置一次 → 乱码。
+3. 多取一次反 → 白底黑字。
+4. 重写 flush 函数时删掉了"12 秒保护窗口"→ 只有按 RST 的瞬间能看到开机图，随后被 LVGL 首帧覆盖成乱码。
+
+**教训**：一次只改一个变量；先读依赖库源码（`esp_lvgl_port` monochrome 转换），别靠试错；留一个卖家原图当标定物，用来切开"硬件链路"与"软件格式"的责任。
+

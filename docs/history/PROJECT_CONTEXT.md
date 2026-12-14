@@ -2144,3 +2144,72 @@ W (10688) i2c scan: 0x74                     ← 10.5 s 又变
 随机地址、且每次不同 = 典型**悬空总线**（模块未接/未供电/线序不对），不是真设备。等新屏接好后应看到 `i2c scan: 0x3C` + `timing: panel_init done`。
 
 **待验证**：新屏冷启动三次，确认 1–3 s 内亮脸（不闪花屏）。
+
+## 59. OLED 显示链路打通（2026-12-14）
+
+**结论：4 针 1.3" OLED（卖家标注 SH1106 兼容）已正常显示，花屏/乱码由四个独立问题叠加造成。**
+
+### 59.1 问题一：初始化表不匹配（花屏、隔行、位置错乱）
+
+这批屏自带的 51 例程 `Initial_LY096BG30()`（`1.3寸OLED 1106（51系列I2C）/iic.c`）用的是：
+
+| 寄存器 | 卖家值 | 说明 |
+|---|---|---|
+| `0x20` | `0x10` | 页寻址模式 |
+| `0xC8` | — | COM 反向扫描 |
+| `0x02` + `0x10` | — | 列地址从第 2 列开始（132 列 RAM）|
+| `0xA8` | `0x3F` | 1/64 多路复用 |
+| `0xD9` | `0x22` | 预充电 |
+| `0xDA` | `0x12` | COM 引脚配置 |
+| `0xDB` | `0x20` | VCOMH |
+| `0x8D` | `0x14` | 电荷泵开（SH1106 式）|
+
+之前误按 CH1116 下发 `0xAD 0x8A`（电荷泵）、`0xD9 0xF1`、`0xDB 0x30`，导致行扫描与预充电不匹配——现象是 16×8 的实心块只亮 4 行横杠。
+
+**修复**：新增 `PanelVendorInit()`，逐条照抄卖家 18 条命令（100 ms 后 `0xAF`），不再调用驱动默认 `esp_lcd_panel_init`。
+
+### 59.2 问题二：数据被转置了两次（乱码主因）
+
+`esp_lvgl_port` 对 I1 屏会先做一次转换（`managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port_disp.c:572` `_lvgl_port_transform_monochrome()`）：
+
+```c
+chroma_color = src[(hor_res>>3)*y + (x>>3)] & (1 << (7 - x%8));   // 读：横向位、MSB 在左
+outbuf = *color_map + res*(out_y>>3) + out_x;                      // 写：页格式、纵向位
+```
+
+也就是说 flush 回调拿到的 `oled_buffer` **已经是页格式（纵向位）**，而我在 `diff_draw_bitmap()` 里又转置了一次 → 图像被拧成乱码。
+
+**修复**：直接按 `src[page*128 + x]` 读页格式，不再转置。
+
+### 59.3 问题三：极性反了（白底黑字）
+
+`esp_lvgl_port` 的 `oled_buffer` 中 `1 = 亮`，与我们写面板的口径一致，**不需要取反**。之前加了 `~row[x]` 导致白底黑字。
+
+### 59.4 问题四：“按 RST 才显示正确画面”
+
+开机图只画一次，LVGL 首帧几毫秒内就会覆盖它；我重写 `diff_draw_bitmap()` 时把原来"12 秒内拒绝 LVGL 覆盖"的保护窗口一起删掉了，于是只有按 RST 的瞬间能看到正确画面。
+
+（最终方案：开机不再画标定图，屏幕保持黑，直接交给 LVGL；标定图/卖家位图只是调试用的临时手段，已从代码移除。）
+
+### 59.5 验证证据
+
+```
+W (788) CompanionS3: vendor init sequence sent
+W (788) timing: panel_init done at 621 ms (took 148 ms)
+W (788) timing: disp_on done at 721 ms
+W (788) timing: page 0 at 734 ms (took 11 ms)
+W (988) timing: frame flushed at 824 ms (bring-up took 352 ms)
+I (6188) display load: 10.1 flush/s, 22.4 pages/s
+I (20498) display load: 0.2 flush/s, 0.1 pages/s
+```
+
+- 固件：`xiaozhi.bin = 0x2664B0`（app 分区余量 39%）
+- 现场照片：白底黑字 → 去掉取反后黑底亮字正确（见对话记录）
+- I2C 地址确认为 `0x3C`（`i2c_master_probe(...,0x3C,100)` 通过），SDA/SCL 未接反（反了不会 ACK）
+
+### 59.6 教训
+
+1. **一次只改一个变量**：这轮曾同时改初始化表 + 数据布局，结果无法归因，白烧两版。
+2. **先读依赖库源码，再猜**：`esp_lvgl_port` 的 monochrome 转换决定了 flush 收到的数据格式，读 30 行代码胜过三轮试错。
+3. **保留一个"已知良好"参照物**：把卖家例程的 `show1[]` 位图原样打进固件当标定图，一次就分清了"面板/写入链路"与"LVGL 转换"的责任边界。
+
