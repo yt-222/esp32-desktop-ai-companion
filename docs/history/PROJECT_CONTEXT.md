@@ -2213,3 +2213,69 @@ I (20498) display load: 0.2 flush/s, 0.1 pages/s
 2. **先读依赖库源码，再猜**：`esp_lvgl_port` 的 monochrome 转换决定了 flush 收到的数据格式，读 30 行代码胜过三轮试错。
 3. **保留一个"已知良好"参照物**：把卖家例程的 `show1[]` 位图原样打进固件当标定图，一次就分清了"面板/写入链路"与"LVGL 转换"的责任边界。
 
+
+
+## 60. 播报卡顿的真正原因：显示把 I2C 总线吃满了（2026-12-14）
+
+### 60.1 症状与取证
+
+用户反馈"播报有点卡，一顿一顿的"。抓 60 s 日志（`F:\dsh-cache\tmp\20261214-155700-stutter\serial.log`）后看到两类证据：
+
+```
+I (11038) CompanionS3: display load: 23.0 flush/s, 45.9 pages/s
+I (16038) CompanionS3: display load: 24.8 flush/s, 49.6 pages/s     ← 空闲也在 25 fps
+
+W (45588) MQTT: Received audio packet with wrong sequence: 5, expected: 4
+W (45758) MQTT: Received audio packet with wrong sequence: 8, expected: 7
+W (46118) MQTT: Received audio packet with wrong sequence: 14, expected: 13
+```
+
+一段播报里丢了 30+ 个音频包，间隔约 180 ms —— 与"一顿一顿"的听感完全对得上。
+
+### 60.2 根因
+
+- 显示层是 `esp_lvgl_port` 的 LVGL 任务在跑，情绪表情是 25 fps 动画；
+- 每帧 diff 后仍有约 2 页需要写，而 I2C 只有 **100 kHz**，单页 128 字节 ≈ 11 ms；
+- 25 fps × 2 页 × 11 ms ≈ **550 ms/s**，超过一半的时间占着总线与 CPU，UDP 收包被挤掉，缓冲满即丢包。
+
+### 60.3 修复（`main/boards/companion-s3/companion_s3.cc`）
+
+| 改动 | 之前 | 之后 |
+|---|---|---|
+| I2C 时钟 | `scl_speed_hz = 100 * 1000` | `400 * 1000` |
+| 刷新上限 | 无（25 fps） | `diff_draw_bitmap()` 里 80 ms 节流 ≈ **12 fps** |
+| 遗留调试 | 2/5/10/20/40 s 各强制整屏重画 | 删除 |
+
+### 60.4 验证（真实对话，`20261214-162111-perf4`）
+
+```
+I (10648) CompanionS3: ASR wake word detected, starting a turn
+I (17708) Application: >> 给我讲一个长一点的笑话，分三半说。
+I (17738) CompanionS3: display load: 0.3 flush/s, 0.8 pages/s
+I (28038) CompanionS3: display load: 6.6 flush/s, 13.1 pages/s
+I (43638) CompanionS3: display load: 4.3 flush/s, 8.6 pages/s
+```
+
+- `wrong sequence` 从 **30+ 条降到 1 条**；
+- 播报期间刷新率 0.3–10.7 fps（限帧生效），空闲 **0 fps**；
+- 用户主观："说完了，现在流畅多了。"
+
+### 60.5 顺带发现（待处理）
+
+同一段日志里模型把提示词模板念了出来：
+
+```
+I (21678) Application: << % get_random_jokes...
+```
+
+这是控制台"角色介绍"里那行占位符被 LLM 当成正文。需要在控制台人设里删掉该行，或改成明确的说明文字（不是交给模型的指令）。
+
+### 60.6 教训
+
+- 显示刷新必须设预算：25 fps 的"顺手动画"在 100 kHz I2C 上就是 55% 的总线占用。
+- 可量化的中间指标（`wrong sequence` 条数、`flush/s`）比"听起来卡不卡"更容易定位，也更容易证明修复有效。
+- 改 I2C 频率属于"一改就见效、风险低"的调优，应该优先于任何音频侧的重编码方案。
+
+### 60.7 同步
+
+`port/xiaozhi-companion-s3/` 已同步 `companion_s3.cc`(B43A9B4D)、`config.h`、`companion_strip.*`、`companion_motion.*`、`sdkconfig.defaults.companion`，与构建目录 SHA-256 前 8 位逐一核对一致。

@@ -131,3 +131,5 @@ second for 30 s still lit up only at ~23 s — so this is the module's own power
 behaviour, not the firmware. The firmware now applies the vendor CH1116 registers
 (`0xD9=0xF1, 0xDA=0x12, 0xDB=0x30, 0x8D=0x94`) and repaints the whole screen at 2/5/10/20/40 s
 so the content is correct the moment the panel wakes.
+
+**Status (2026-12-14)**: 显示链路 400 kHz + 12 fps 限帧后，播报中 MQTT 音频丢包从 30+ 降到 1，主观流畅；空闲刷新 0 fps。xiaozhi 端口的板级源码已同步进 `port/xiaozhi-companion-s3/`。

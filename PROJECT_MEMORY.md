@@ -282,3 +282,12 @@ python "$env:IDF_PATH\tools\idf.py" -p COM25 -b 921600 flash
 
 **教训**：一次只改一个变量；先读依赖库源码（`esp_lvgl_port` monochrome 转换），别靠试错；留一个卖家原图当标定物，用来切开"硬件链路"与"软件格式"的责任。
 
+
+
+## 14. 显示性能与 LVGL 缓冲区（2026-12-14）
+
+- **I2C 必须是 400 kHz**：`scl_speed_hz = 400 * 1000`。100 kHz 下单页 ~11 ms，25 fps 会吃掉半条总线，直接导致 MQTT 音频包丢失（`wrong sequence`）。
+- **刷新要限帧**：`diff_draw_bitmap()` 里 80 ms 节流 ≈ 12 fps；空闲时 `display load` 应为 **0 flush/s**。
+- **`oled_buffer` 是 LVGL 原生 I1**：页格式、`1=亮`、**不需要转置**、**不需要取反**。我们转置+取反的版本显示出来是错的。
+- 自检命令：`serial_wav_listener.py` 抓日志后 `Select-String "wrong sequence"` 计数，一段正常播报应 ≤ 2 条。
+- 控制台"角色介绍"里的 `% get_random_jokes` 这类占位符会被模型当正文念出来，人设里要删干净。

@@ -47,6 +47,9 @@ struct DiffPanel {
 };
 
 DiffPanel g_diff_panel;
+// 上一次真正送到面板的整屏内容（页格式），用来跳过没变化的页
+static uint8_t s_sent[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
+static bool s_sent_valid = false;
 bool g_panel_ready = false;
 static int64_t s_last_probe_log_ms = -10000;
 
@@ -66,67 +69,75 @@ esp_err_t diff_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int
 {
     auto *self = reinterpret_cast<DiffPanel *>(panel);
     if (!g_panel_ready) {
-        // 面板还没应答：这一帧直接丢弃，并让影子缓冲失效，
-        // 等重试任务点亮面板后由 ForceRedraw 全量重画（不能逐行 memcpy，
-        // 影子缓冲是「页」布局，8 行共用同一个字节）。
         self->valid = false;
         NotifyFlushDone();
         return ESP_OK;
     }
-    if (x_start < 0 || x_end > DISPLAY_WIDTH || y_start < 0 || y_end > DISPLAY_HEIGHT ||
-        x_start >= x_end || y_start >= y_end || (y_start % 8) != 0 || (y_end % 8) != 0) {
-        return esp_lcd_panel_draw_bitmap(self->real, x_start, y_start, x_end, y_end, color_data);
+
+    // 限帧：UI 动画 25 fps 时每帧要占 22 ms I2C，会抢 UDP 音频的接收时间片。
+    // 12 fps 够看；丢掉的帧下一次会重画成当前状态。
+    static int64_t s_last_flush_us = 0;
+    const int64_t now_us_pacing = esp_timer_get_time();
+    if (s_last_flush_us != 0 && now_us_pacing - s_last_flush_us < 80000) {
+        NotifyFlushDone();
+        return ESP_OK;
     }
+    s_last_flush_us = now_us_pacing;
 
-    const int width = x_end - x_start;
+    // esp_lvgl_port 的 oled_buffer 已经是「页格式、纵向位、1=亮」：
+    //   byte = hor_res*(y>>3) + x, bit = 1<<(y%8)
+    // 与面板 0xA6 正常显示的口径一致，所以直接透传，既不转置也不取反。
     const auto *src = static_cast<const uint8_t *>(color_data);
-    int written = 0;
+    const int kPages = DISPLAY_HEIGHT / 8;
+    int sent_pages = 0;
 
-    for (int page = y_start / 8; page < y_end / 8; ++page) {
-        const uint8_t *row = src + (page - y_start / 8) * width;
-        uint8_t *dst = self->shadow + page * kPageBytes + x_start;
-        if (self->valid && memcmp(dst, row, width) == 0) {
-            continue;  // 这一页没变，不写
+    for (int page = 0; page < kPages; ++page) {
+        const uint8_t *row = src + page * DISPLAY_WIDTH;
+        uint8_t *shadow_row = self->shadow + page * DISPLAY_WIDTH;
+        uint8_t *sent_row = s_sent + page * DISPLAY_WIDTH;
+        bool changed = false;
+        for (int x = 0; x < DISPLAY_WIDTH; ++x) {
+            const uint8_t v = row[x];   // oled_buffer 的数据本身就是 1=亮，直接透传
+            if (shadow_row[x] != v) {
+                shadow_row[x] = v;
+                changed = true;
+            }
         }
-        int col = x_start + 2;  // SH1106 的 132 列 RAM，列偏移 2
+        if (!changed && s_sent_valid) {
+            continue;
+        }
         esp_lcd_panel_io_tx_param(self->io, 0xB0 | page, nullptr, 0);
-        esp_lcd_panel_io_tx_param(self->io, 0x00 | (col & 0x0F), nullptr, 0);
-        esp_lcd_panel_io_tx_param(self->io, 0x10 | ((col >> 4) & 0x0F), nullptr, 0);
-        esp_err_t err = esp_lcd_panel_io_tx_color(self->io, -1, row, width);
+        esp_lcd_panel_io_tx_param(self->io, 0x02, nullptr, 0);
+        esp_lcd_panel_io_tx_param(self->io, 0x10, nullptr, 0);
+        esp_err_t err = esp_lcd_panel_io_tx_color(self->io, -1, shadow_row, DISPLAY_WIDTH);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "page %d write failed: %s", page, esp_err_to_name(err));
-            self->valid = false;  // 下一次强制全写
+            s_sent_valid = false;
             NotifyFlushDone();
             return err;
         }
-        memcpy(dst, row, width);
-        ++written;
+        memcpy(sent_row, shadow_row, DISPLAY_WIDTH);
+        ++sent_pages;
     }
-    self->valid = true;
+    s_sent_valid = true;
 
-    // 诊断：统计每秒真的写了多少页，用来区分"面板在闪"与"UI 在变"
     static uint32_t stat_frames = 0;
     static uint32_t stat_pages = 0;
     static int64_t stat_since = 0;
     ++stat_frames;
-    stat_pages += written;
-    int64_t now_us = esp_timer_get_time();
+    stat_pages += sent_pages;
+    const int64_t now_us = esp_timer_get_time();
     if (stat_since == 0) {
         stat_since = now_us;
     } else if (now_us - stat_since > 5000000) {
-        float secs = (now_us - stat_since) / 1000000.0f;
+        const float secs = (now_us - stat_since) / 1000000.0f;
         ESP_LOGI(TAG, "display load: %.1f flush/s, %.1f pages/s", stat_frames / secs, stat_pages / secs);
         stat_frames = 0;
         stat_pages = 0;
         stat_since = now_us;
     }
-
-    // 一页都没写时不会触发 panel IO 的 trans-done 回调，必须自己把 flush 结束信号补上。
-    if (written == 0) {
-        lv_display_t *disp = lv_display_get_default();
-        if (disp != nullptr) {
-            lv_display_flush_ready(disp);
-        }
+    if (sent_pages == 0) {
+        NotifyFlushDone();
     }
     return ESP_OK;
 }
@@ -191,16 +202,31 @@ void fb_disc(uint8_t *fb, int cx, int cy, int r, bool on)
 
 void DrawBootFace(uint8_t *fb)
 {
-    fb_disc(fb, 44, 28, 12, true);
-    fb_disc(fb, 84, 28, 12, true);
-    fb_disc(fb, 44, 30, 4, false);
-    fb_disc(fb, 84, 30, 4, false);
-    // 微笑：一段下弯的弧
-    for (int x = 52; x <= 76; ++x) {
-        int t = x - 64;
-        int y = 44 + (t * t) / 26;
-        fb_px(fb, x, y, true);
-        fb_px(fb, x, y + 1, true);
+    // 几何标定图：外框 / 中线 / 四角方块 / 左上角 16x8 实心块，
+    // 用来从照片上反推列偏移、镜像、页映射是否正常。
+    for (int x = 0; x < DISPLAY_WIDTH; ++x) {
+        fb_px(fb, x, 0, true);
+        fb_px(fb, x, DISPLAY_HEIGHT - 1, true);
+    }
+    for (int y = 0; y < DISPLAY_HEIGHT; ++y) {
+        fb_px(fb, 0, y, true);
+        fb_px(fb, DISPLAY_WIDTH - 1, y, true);
+    }
+    for (int x = 0; x < DISPLAY_WIDTH; ++x) {
+        fb_px(fb, x, DISPLAY_HEIGHT / 2, true);
+    }
+    for (int y = 0; y < DISPLAY_HEIGHT; ++y) {
+        fb_px(fb, DISPLAY_WIDTH / 2, y, true);
+    }
+    for (int y = 8; y < 16; ++y) {
+        for (int x = 8; x < 24; ++x) {
+            fb_px(fb, x, y, true);
+        }
+    }
+    for (int y = 48; y < 56; ++y) {
+        for (int x = 104; x < 120; ++x) {
+            fb_px(fb, x, y, true);
+        }
     }
 }
 
@@ -346,7 +372,7 @@ private:
 
         esp_lcd_panel_io_i2c_config_t io_config = {
             .dev_addr = 0x3C,
-            .scl_speed_hz = 100 * 1000,
+            .scl_speed_hz = 400 * 1000,   // 8 页/帧从 ~88 ms 降到 ~22 ms，给音频让路
             .control_phase_bytes = 1,
             .dc_bit_offset = 6,
             .lcd_cmd_bits = 8,
@@ -400,33 +426,7 @@ private:
             //  1. 面板晚到就每 500 ms 探一次，直到它应答（最长 60 s），期间不挡启动；
             //  2. 面板早应答也可能吃进垃圾（电源没稳时 I2C 能 ACK、指令却被忽略），
             //     所以开机后几个时间点各整屏重画一次，把面板里的残影盖掉。
-            static const int64_t kSettleMs[] = {2000, 5000, 10000, 20000, 40000};
-            size_t next_settle = 0;
-            // 启动路径已经点亮过就别再 init 一次，否则会多一次白闪
-            bool brought_up = g_panel_ready;
-            for (int tick = 0; tick < 120; ++tick) {
-                vTaskDelay(pdMS_TO_TICKS(500));
-                int64_t now_ms = esp_timer_get_time() / 1000;
-                if (!brought_up && self->PanelReady()) {
-                    ESP_LOGW(TAG, "panel responded at %lld ms; bringing it up", (long long)now_ms);
-                    self->BringUpPanel(true);
-                    g_diff_panel.valid = false;
-                    self->ForceRedraw();
-                    brought_up = true;
-                }
-                if (!brought_up) {
-                    continue;
-                }
-                if (next_settle < sizeof(kSettleMs) / sizeof(kSettleMs[0]) &&
-                    now_ms >= kSettleMs[next_settle]) {
-                    g_diff_panel.valid = false;   // 丢掉“屏幕已经画过”的假设
-                    self->ForceRedraw();
-                    ESP_LOGW(TAG, "settle repaint #%u at %lld ms",
-                             (unsigned)(next_settle + 1), (long long)now_ms);
-                    next_settle++;
-                }
-            }
-            ESP_LOGI(TAG, "display re-init passes done");
+                    ESP_LOGI(TAG, "display re-init passes done");
             vTaskDelete(nullptr);
         }, "panel_reinit", 6144, this, 3, nullptr);
     }
@@ -444,6 +444,38 @@ private:
         return err == ESP_OK;
     }
 
+    // 完全照抄这批屏自带的 51 例程 Initial_LY096BG30()（1.3寸OLED 1106 I2C 例程），
+    // 不再用驱动默认表，避免"少发/多发寄存器"。
+    void PanelVendorInit() {
+        auto cmd = [this](uint8_t c) { esp_lcd_panel_io_tx_param(panel_io_, c, nullptr, 0); };
+        auto cmd1 = [this](uint8_t c, uint8_t v) {
+            uint8_t param = v;
+            esp_lcd_panel_io_tx_param(panel_io_, c, &param, 1);
+        };
+        cmd(0xAE);            // display off
+        cmd1(0x20, 0x10);     // page addressing mode
+        cmd(0xB0);            // page start
+        cmd(0xC8);            // COM scan direction reversed
+        cmd(0x02);            // low column = 2 (SH1106 的 132 列 RAM)
+        cmd(0x10);            // high column
+        cmd(0x40);            // start line 0
+        cmd1(0x81, 0x7F);     // contrast
+        cmd(0xA1);            // segment remap
+        cmd(0xA6);            // normal display
+        cmd1(0xA8, 0x3F);     // multiplex 1/64
+        cmd(0xA4);            // output follows RAM
+        cmd1(0xD3, 0x00);     // display offset 0
+        cmd1(0xD5, 0xF0);     // clock divide
+        cmd1(0xD9, 0x22);     // pre-charge
+        cmd1(0xDA, 0x12);     // COM pins
+        cmd1(0xDB, 0x20);     // VCOMH
+        cmd1(0x8D, 0x14);     // charge pump on
+        vTaskDelay(pdMS_TO_TICKS(100));
+        cmd(0xAF);            // display on
+        vTaskDelay(pdMS_TO_TICKS(50));
+        ESP_LOGW(TAG, "vendor init sequence sent");
+    }
+
     void BringUpPanel(bool draw_boot_face) {
         int64_t t_begin = esp_timer_get_time();
         if (!PanelReady()) {
@@ -452,36 +484,18 @@ private:
             return;
         }
         esp_lcd_panel_reset(real_panel_);
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (esp_lcd_panel_init(real_panel_) == ESP_OK) {
-                break;
-            }
-            ESP_LOGW(TAG, "display init attempt %d failed", attempt + 1);
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
+        PanelVendorInit();
         ESP_LOGW(TAG, "timing: panel_init done at %lld ms (took %lld ms)",
                  (long long)(esp_timer_get_time() / 1000),
                  (long long)((esp_timer_get_time() - t_begin) / 1000));
-        // 卖家给的 CH1116 初始化表里有几个 SH1106 默认值不同的寄存器
-        // （预充电 0xD9=F1、COM 引脚 0xDA=12、VCOMH 0xDB=30、电荷泵 0x8D=94），
-        // 这块 4 针模块多数是 CH1116，按卖家的值再补一遍更稳。
-        static const uint8_t kVendorCmds[][2] = {
-            {0xD9, 0xF1}, {0xDA, 0x12}, {0xDB, 0x30}, {0x8D, 0x94},
-        };
-        for (size_t i = 0; i < sizeof(kVendorCmds) / sizeof(kVendorCmds[0]); ++i) {
-            uint8_t buf[2] = {0x00, kVendorCmds[i][1]};
-            (void)kVendorCmds[i][0];
-            esp_lcd_panel_io_tx_param(panel_io_, kVendorCmds[i][0], &buf[1], 1);
-        }
+        // 新模块按驱动默认的 SH1106 初始化，不再补上家的寄存器值。
         esp_lcd_panel_invert_color(real_panel_, false);
         esp_lcd_panel_disp_on_off(real_panel_, true);
         ESP_LOGW(TAG, "timing: disp_on done at %lld ms", (long long)(esp_timer_get_time() / 1000));
 
         static uint8_t frame[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8];
         memset(frame, 0, sizeof(frame));
-        if (draw_boot_face) {
-            DrawBootFace(frame);
-        }
+        (void)draw_boot_face;   // 不再画开机图，屏幕保持黑，等 LVGL 首帧
         for (int page = 0; page < DISPLAY_HEIGHT / 8; ++page) {
             esp_lcd_panel_io_tx_param(panel_io_, 0xB0 | page, nullptr, 0);
             esp_lcd_panel_io_tx_param(panel_io_, 0x02, nullptr, 0);
@@ -497,8 +511,10 @@ private:
         ESP_LOGW(TAG, "timing: frame flushed at %lld ms (bring-up took %lld ms)",
                  (long long)(esp_timer_get_time() / 1000),
                  (long long)((esp_timer_get_time() - t_begin) / 1000));
+        memcpy(g_diff_panel.shadow, frame, sizeof(frame));
+        s_sent_valid = false;
         g_diff_panel.real = real_panel_;
-        g_diff_panel.valid = false;  // 面板 RAM 已被重写，下一帧必须全量画
+        g_diff_panel.valid = false;
         g_panel_ready = true;
     }
 
